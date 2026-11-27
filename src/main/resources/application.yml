@@ -1,0 +1,36 @@
+# Values come from environment variables or from backend/.env (imported below). See .env.example.
+spring:
+  application:
+    name: bond-backend
+  config:
+    import:
+      - optional:file:./.env[.properties]
+
+server:
+  port: ${SERVER_PORT:8080}
+
+app:
+  chain:
+    rpc-url: ${SEPOLIA_RPC_URL:}
+    receipt-timeout-seconds: 300
+  signer:
+    # kms         -> Platform Admin / Registrar / B&D is the AWS KMS key (KMS_KEY_ID)
+    # private-key -> same role played by ADMIN_PRIVATE_KEY (or DEPLOYER_PRIVATE_KEY); handy for a local hardhat node
+    type: ${SIGNER_TYPE:kms}
+    kms-key-id: ${KMS_KEY_ID:}
+    aws-region: ${AWS_REGION:}
+    admin-private-key: ${ADMIN_PRIVATE_KEY:${DEPLOYER_PRIVATE_KEY:}}
+  state-file: ${STATE_FILE:./deployment-state.json}
+  # Implementation (master copy) contracts are deployed once per chain and reused by every later deployment.
+  implementations-file: ${IMPLEMENTATIONS_FILE:./implementations-state.json}
+  deal:
+    token-name: ACME Corp / 3.875% Fixed EMTN
+    token-symbol: TR-51X5RT-01
+    decimals: 0
+    supply-limit: 5000
+    price-per-bond-eurd: 99.9
+    fund-per-wallet-eurd: 1000000
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html

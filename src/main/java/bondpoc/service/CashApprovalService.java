@@ -1,0 +1,79 @@
+package bondpoc.service;
+
+import static bondpoc.model.Amounts.eurdToRaw;
+import static bondpoc.model.Amounts.formatEurd;
+
+import bondpoc.api.ApiException;
+import bondpoc.chain.ChainClient.UnsignedTransaction;
+import bondpoc.chain.ContractClient;
+import bondpoc.chain.TxResult;
+import bondpoc.dto.CashApprovalRequest;
+import bondpoc.dto.CashApprovalResponse;
+import java.math.BigInteger;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+
+/**
+ * Step 10 for investors whose private key the backend does not have: the investor approves its EURd to the
+ * DVD manager by signing the transaction in its own wallet.
+ * <ol>
+ *   <li>{@link #buildApproval} returns the unsigned approve transaction.</li>
+ *   <li>The investor signs it, and either its wallet sends it, or the signed transaction is passed to
+ *       {@link #broadcast}.</li>
+ * </ol>
+ * POST /api/settlements then sees the allowance and skips its own approve step.
+ */
+@Service
+public class CashApprovalService {
+    private final ContractClient contractClient;
+    private final StateStore stateStore;
+
+    public CashApprovalService(ContractClient contractClient, StateStore stateStore) {
+        this.contractClient = contractClient;
+        this.stateStore = stateStore;
+    }
+
+    public CashApprovalResponse buildApproval(CashApprovalRequest request) {
+        DeploymentState deal = stateStore.require(request.tokenAddress());
+        String investor = ContractClient.toChecksumAddress(request.investorAddress());
+        BigInteger amountRaw = approvalAmount(request, deal);
+
+        if (!contractClient.isWhitelisted(deal.identityRegistry(), investor)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, investor + " is not whitelisted in the deal " + deal.tokenName()
+                    + ", so it could not take part in the settlement");
+        }
+        if (contractClient.ethBalance(investor).signum() == 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Investor " + investor + " has no ETH to pay the gas of the approval - fund it first");
+        }
+
+        UnsignedTransaction transaction = contractClient.buildApproveTransaction(investor, deal.cashToken(), deal.dvd(), amountRaw);
+        return new CashApprovalResponse(
+                investor,
+                deal.cashToken(),
+                deal.dvd(),
+                formatEurd(amountRaw),
+                amountRaw.toString(),
+                formatEurd(contractClient.allowance(deal.cashToken(), investor, deal.dvd())),
+                formatEurd(contractClient.balanceOf(deal.cashToken(), investor)),
+                transaction,
+                "Sign 'transaction' with the investor wallet " + investor + ". Either let the wallet send it, or send the "
+                        + "signed transaction to POST /api/transactions/broadcast. Then call POST /api/settlements.");
+    }
+
+    /** Sends a transaction the investor signed and waits until it is mined. */
+    public TxResult broadcast(String signedTransaction) {
+        return contractClient.broadcastSignedTransaction(signedTransaction);
+    }
+
+    /** The EURd to approve: bonds x price of the deal, or the given amountEurd. Exactly one of them must be set. */
+    private static BigInteger approvalAmount(CashApprovalRequest request, DeploymentState deal) {
+        boolean hasBonds = request.bonds() != null;
+        boolean hasAmount = request.amountEurd() != null;
+        if (hasBonds == hasAmount) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Give either bonds or amountEurd (exactly one of them)");
+        }
+        return hasBonds
+                ? deal.pricePerBondRaw().multiply(BigInteger.valueOf(request.bonds()))
+                : eurdToRaw(request.amountEurd());
+    }
+}
