@@ -4,19 +4,29 @@ import static bondpoc.model.Amounts.eurdToRaw;
 import static bondpoc.model.Amounts.formatEth;
 import static bondpoc.model.Amounts.formatGwei;
 
+import static bondpoc.chain.Contracts.ZERO_ADDRESS;
+
 import bondpoc.api.ApiException;
-import bondpoc.chain.ContractClient;
-import bondpoc.chain.ContractClient.TrexSuiteRequest;
+import bondpoc.chain.ChainClient;
+import bondpoc.chain.Contracts;
 import bondpoc.chain.GasEstimator;
 import bondpoc.chain.GasEstimator.GasEstimate;
 import bondpoc.chain.SignerProvider;
-import bondpoc.chain.TxSigner;
+import bondpoc.chain.contracts.IdentityRegistry;
+import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.SupplyLimitModule;
+import bondpoc.chain.contracts.TREXFactory;
+import bondpoc.chain.contracts.TREXGateway;
+import bondpoc.chain.contracts.TREXGateway.ClaimDetails;
+import bondpoc.chain.contracts.TREXGateway.TokenDetails;
+import bondpoc.chain.contracts.Token;
 import bondpoc.config.AppProperties;
 import bondpoc.dto.DeployRequest;
 import bondpoc.model.PlatformContracts;
 import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +34,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.web3j.crypto.Keys;
+import org.web3j.utils.Numeric;
 
 /**
  * Deploys a new deal (POST /api/deployments):
@@ -40,16 +52,19 @@ import org.springframework.stereotype.Service;
 public class DeploymentService {
     private static final Logger log = LoggerFactory.getLogger(DeploymentService.class);
 
-    private final ContractClient contractClient;
+    private final Contracts contracts;
+    private final ChainClient chainClient;
     private final GasEstimator gasEstimator;
     private final PlatformService platformService;
     private final SignerProvider signerProvider;
     private final StateStore stateStore;
     private final AppProperties appProperties;
 
-    public DeploymentService(ContractClient contractClient, GasEstimator gasEstimator, PlatformService platformService,
-                             SignerProvider signerProvider, StateStore stateStore, AppProperties appProperties) {
-        this.contractClient = contractClient;
+    public DeploymentService(Contracts contracts, ChainClient chainClient, GasEstimator gasEstimator,
+                             PlatformService platformService, SignerProvider signerProvider, StateStore stateStore,
+                             AppProperties appProperties) {
+        this.contracts = contracts;
+        this.chainClient = chainClient;
         this.gasEstimator = gasEstimator;
         this.platformService = platformService;
         this.signerProvider = signerProvider;
@@ -65,8 +80,7 @@ public class DeploymentService {
     private record Whitelist(List<String> allWallets, List<String> investors) {}
 
     public DeploymentState deploy(DeployRequest request, StepRecorder steps) {
-        TxSigner admin = signerProvider.admin();
-        String adminAddress = admin.address();
+        String adminAddress = signerProvider.admin().address();
         DealSettings deal = dealSettings(request);
         Whitelist whitelist = whitelist(adminAddress, request.whitelistAddresses());
 
@@ -77,25 +91,28 @@ public class DeploymentService {
                 () -> checkAdminCanPayForGas(steps, platform, adminAddress, deal, whitelist));
 
         // ---- steps 1-6: the shared platform
-        platformService.deployMissingContracts(platform, admin, steps);
+        platformService.deployMissingContracts(platform, adminAddress, steps);
 
-        // ---- step 7: the deal
-        TrexSuiteRequest suite = new TrexSuiteRequest(adminAddress, deal.tokenName(), deal.tokenSymbol(), deal.decimals(),
-                platform.supplyLimitModule, deal.supplyLimit());
+        // ---- step 7: the deal (token, identity registry + storage, compliance and the token's identity)
         String tokenAddress = steps.run("Step 7: deploy the deal (gateway.deployTREXSuite)", () -> {
-            steps.tx(contractClient.deployTrexSuite(admin, platform.gateway, suite));
-            String newToken = contractClient.getDeployedToken(platform.trexFactory, adminAddress, deal.tokenName());
-            if (newToken.equalsIgnoreCase(ContractClient.ZERO_ADDRESS)) {
+            TREXGateway gateway = contracts.load(TREXGateway::load, platform.gateway);
+            steps.tx(contracts.send("gateway.deployTREXSuite",
+                    gateway.deployTREXSuite(tokenDetails(adminAddress, deal, platform.supplyLimitModule), ClaimDetails.none())));
+            String newToken = deployedToken(platform, adminAddress, deal.tokenName());
+            if (newToken.equalsIgnoreCase(ZERO_ADDRESS)) {
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "Factory returned no token for deal '" + deal.tokenName() + "'");
             }
             return newToken;
         });
-        String identityRegistry = contractClient.getIdentityRegistry(tokenAddress);
-        String compliance = contractClient.getCompliance(tokenAddress);
+        Token token = contracts.load(Token::load, tokenAddress);
+        String identityRegistry = contracts.call(token.identityRegistry());
+        String compliance = contracts.call(token.compliance());
 
-        // ---- step 8: whitelist (each wallet is registered as its own identity)
-        steps.run("Step 8: whitelist wallets (batchRegisterIdentity)",
-                () -> steps.tx(contractClient.batchRegisterIdentity(admin, identityRegistry, whitelist.allWallets())));
+        // ---- step 8: whitelist (each wallet is registered as its own identity, country 0)
+        List<String> wallets = whitelist.allWallets();
+        steps.run("Step 8: whitelist wallets (batchRegisterIdentity)", () -> steps.tx(contracts.send(
+                "identityRegistry.batchRegisterIdentity", contracts.load(IdentityRegistry::load, identityRegistry)
+                        .batchRegisterIdentity(wallets, wallets, Collections.nCopies(wallets.size(), BigInteger.ZERO)))));
 
         // The deal is usable from here on: save it now, so a failure while funding does not lose it.
         Instant deployedAt = Instant.now();
@@ -105,8 +122,9 @@ public class DeploymentService {
         // ---- funding: EURd test cash for every investor
         List<String> funded = new ArrayList<>();
         steps.run("Fund whitelisted wallets with EURd", () -> {
+            MockCashToken cashToken = contracts.load(MockCashToken::load, platform.cashToken);
             for (String investor : whitelist.investors()) {
-                steps.tx(contractClient.mint(admin, platform.cashToken, investor, deal.fundingPerWalletRaw()));
+                steps.tx(contracts.send("mint(" + investor + ")", cashToken.mint(investor, deal.fundingPerWalletRaw())));
                 funded.add(investor);
             }
         });
@@ -136,7 +154,7 @@ public class DeploymentService {
         walletsByLowercase.put(adminAddress.toLowerCase(), adminAddress);
         List<String> investors = new ArrayList<>();
         for (String requested : requestedAddresses) {
-            String wallet = ContractClient.toChecksumAddress(requested);
+            String wallet = Keys.toChecksumAddress(requested);
             if (walletsByLowercase.putIfAbsent(wallet.toLowerCase(), wallet) == null) {
                 investors.add(wallet);
             }
@@ -152,8 +170,8 @@ public class DeploymentService {
         if (platform.trexFactory == null) {
             return; // a new factory is deployed in this run, so every name is free
         }
-        String existingToken = contractClient.getDeployedToken(platform.trexFactory, adminAddress, tokenName);
-        if (!existingToken.equalsIgnoreCase(ContractClient.ZERO_ADDRESS)) {
+        String existingToken = deployedToken(platform, adminAddress, tokenName);
+        if (!existingToken.equalsIgnoreCase(ZERO_ADDRESS)) {
             throw new ApiException(HttpStatus.CONFLICT, "A deal named '" + tokenName + "' was already deployed by this admin (token "
                     + existingToken + "). Pass a different tokenName.");
         }
@@ -165,11 +183,12 @@ public class DeploymentService {
      */
     private void checkAdminCanPayForGas(StepRecorder steps, PlatformContracts platform, String adminAddress,
                                         DealSettings deal, Whitelist whitelist) {
-        TrexSuiteRequest suite = new TrexSuiteRequest(adminAddress, deal.tokenName(), deal.tokenSymbol(), deal.decimals(),
-                platform.supplyLimitModule, deal.supplyLimit());
-        GasEstimate estimate = gasEstimator.estimateDeployment(platform, adminAddress, suite,
+        // deployTREXSuite can only be simulated when the supply limit module it attaches already exists
+        TokenDetails tokenDetails = platform.supplyLimitModule == null
+                ? null : tokenDetails(adminAddress, deal, platform.supplyLimitModule);
+        GasEstimate estimate = gasEstimator.estimateDeployment(platform, adminAddress, tokenDetails,
                 whitelist.allWallets().size(), whitelist.investors(), deal.fundingPerWalletRaw());
-        BigInteger balance = contractClient.ethBalance(adminAddress);
+        BigInteger balance = chainClient.balance(adminAddress);
 
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("adminAddress", adminAddress);
@@ -196,6 +215,29 @@ public class DeploymentService {
     }
 
     // ================================================================== helpers
+
+    /**
+     * The deal's token settings for deployTREXSuite: the admin is owner, registry agent and token agent, and the supply
+     * limit module is attached with {@code setSupplyLimit}. The factory deploys a new identity registry storage and
+     * creates the token's identity (both zero addresses).
+     */
+    private TokenDetails tokenDetails(String adminAddress, DealSettings deal, String supplyLimitModule) {
+        String setSupplyLimit = contracts.load(SupplyLimitModule::load, supplyLimitModule)
+                .setSupplyLimit(BigInteger.valueOf(deal.supplyLimit())).encodeFunctionCall();
+        return new TokenDetails(adminAddress, deal.tokenName(), deal.tokenSymbol(), deal.decimals(),
+                ZERO_ADDRESS, ZERO_ADDRESS,
+                List.of(adminAddress), List.of(adminAddress),
+                List.of(supplyLimitModule), List.of(Numeric.hexStringToByteArray(setSupplyLimit)));
+    }
+
+    /**
+     * The token the factory created for a deal, or the zero address. The gateway uses salt = owner address
+     * (lowercase hex) + token name, so a name can be used only once per owner.
+     */
+    private String deployedToken(PlatformContracts platform, String adminAddress, String tokenName) {
+        return contracts.call(contracts.load(TREXFactory::load, platform.trexFactory)
+                .getToken(adminAddress.toLowerCase() + tokenName));
+    }
 
     private static DeploymentState deploymentState(PlatformContracts platform, String adminAddress, DealSettings deal,
                                                    String token, String identityRegistry, String compliance,

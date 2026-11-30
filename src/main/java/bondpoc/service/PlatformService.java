@@ -1,12 +1,34 @@
 package bondpoc.service;
 
-import bondpoc.chain.ContractClient;
+import static bondpoc.chain.Contracts.ZERO_ADDRESS;
+
+import bondpoc.chain.ArtifactStore;
+import bondpoc.chain.ChainClient;
+import bondpoc.chain.Contracts;
 import bondpoc.chain.TxResult;
-import bondpoc.chain.TxSigner;
+import bondpoc.chain.contracts.ClaimTopicsRegistry;
+import bondpoc.chain.contracts.DVDTransferManager;
+import bondpoc.chain.contracts.IdFactory;
+import bondpoc.chain.contracts.Identity;
+import bondpoc.chain.contracts.IdentityRegistry;
+import bondpoc.chain.contracts.IdentityRegistryStorage;
+import bondpoc.chain.contracts.ImplementationAuthority;
+import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.ModularCompliance;
+import bondpoc.chain.contracts.ModuleProxy;
+import bondpoc.chain.contracts.Ownable;
+import bondpoc.chain.contracts.SupplyLimitModule;
+import bondpoc.chain.contracts.TREXFactory;
+import bondpoc.chain.contracts.TREXGateway;
+import bondpoc.chain.contracts.TREXImplementationAuthority;
+import bondpoc.chain.contracts.Token;
+import bondpoc.chain.contracts.TrustedIssuersRegistry;
 import bondpoc.model.PlatformContracts;
+import java.math.BigInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.web3j.utils.Numeric;
 
 /**
  * Steps 1-6: the shared platform that every deal uses.
@@ -23,12 +45,17 @@ import org.springframework.stereotype.Service;
 public class PlatformService {
     private static final Logger log = LoggerFactory.getLogger(PlatformService.class);
 
-    private final ContractClient contractClient;
+    private final Contracts contracts;
+    private final ChainClient chainClient;
+    private final ArtifactStore artifactStore;
     private final PlatformStore platformStore;
     private final StateStore stateStore;
 
-    public PlatformService(ContractClient contractClient, PlatformStore platformStore, StateStore stateStore) {
-        this.contractClient = contractClient;
+    public PlatformService(Contracts contracts, ChainClient chainClient, ArtifactStore artifactStore,
+                           PlatformStore platformStore, StateStore stateStore) {
+        this.contracts = contracts;
+        this.chainClient = chainClient;
+        this.artifactStore = artifactStore;
         this.platformStore = platformStore;
         this.stateStore = stateStore;
     }
@@ -41,7 +68,7 @@ public class PlatformService {
      * reused too. Sends no transactions.
      */
     public PlatformContracts loadReusablePlatform(String adminAddress) {
-        PlatformContracts platform = platformStore.load(contractClient.chainId());
+        PlatformContracts platform = platformStore.load(chainClient.chainId());
         if (platform.admin == null) {
             copyFromLatestDeployment(platform, adminAddress);
         }
@@ -86,19 +113,17 @@ public class PlatformService {
     // ================================================================== phase 2: deploy what is missing
 
     /** Deploys every platform contract that is null, step by step, saving the platform after each step. */
-    public void deployMissingContracts(PlatformContracts platform, TxSigner admin, StepRecorder steps) {
-        String adminAddress = admin.address();
-
+    public void deployMissingContracts(PlatformContracts platform, String adminAddress, StepRecorder steps) {
         if (platform.hasImplementations()) {
             reused(steps, "Step 1: implementation contracts");
         } else {
             steps.run("Step 1: deploy implementation contracts", () -> {
-                platform.tokenImplementation = deployed(steps, contractClient.deployTrexImplementation(admin, "Token"));
-                platform.claimTopicsRegistryImplementation = deployed(steps, contractClient.deployTrexImplementation(admin, "ClaimTopicsRegistry"));
-                platform.trustedIssuersRegistryImplementation = deployed(steps, contractClient.deployTrexImplementation(admin, "TrustedIssuersRegistry"));
-                platform.identityRegistryStorageImplementation = deployed(steps, contractClient.deployTrexImplementation(admin, "IdentityRegistryStorage"));
-                platform.identityRegistryImplementation = deployed(steps, contractClient.deployTrexImplementation(admin, "IdentityRegistry"));
-                platform.modularComplianceImplementation = deployed(steps, contractClient.deployTrexImplementation(admin, "ModularCompliance"));
+                platform.tokenImplementation = deployed(steps, contracts.deploy("Token", Token::deploy));
+                platform.claimTopicsRegistryImplementation = deployed(steps, contracts.deploy("ClaimTopicsRegistry", ClaimTopicsRegistry::deploy));
+                platform.trustedIssuersRegistryImplementation = deployed(steps, contracts.deploy("TrustedIssuersRegistry", TrustedIssuersRegistry::deploy));
+                platform.identityRegistryStorageImplementation = deployed(steps, contracts.deploy("IdentityRegistryStorage", IdentityRegistryStorage::deploy));
+                platform.identityRegistryImplementation = deployed(steps, contracts.deploy("IdentityRegistry", IdentityRegistry::deploy));
+                platform.modularComplianceImplementation = deployed(steps, contracts.deploy("ModularCompliance", ModularCompliance::deploy));
             });
             save(platform, adminAddress);
         }
@@ -107,8 +132,19 @@ public class PlatformService {
             reused(steps, "Step 2: TREXImplementationAuthority");
         } else {
             steps.run("Step 2: deploy TREXImplementationAuthority + register version 1.0.0", () -> {
-                String authority = deployed(steps, contractClient.deployTrexImplementationAuthority(admin));
-                steps.tx(contractClient.addAndUseTrexVersion(admin, authority, platform));
+                // the reference authority: no factory / authority-factory yet
+                String authority = deployed(steps, contracts.deploy("TREXImplementationAuthority",
+                        (w, tm, gas) -> TREXImplementationAuthority.deploy(w, tm, gas, true, ZERO_ADDRESS, ZERO_ADDRESS)));
+                var version = new TREXImplementationAuthority.Version(BigInteger.ONE, BigInteger.ZERO, BigInteger.ZERO);
+                var implementations = new TREXImplementationAuthority.TREXContracts(
+                        platform.tokenImplementation,
+                        platform.claimTopicsRegistryImplementation,
+                        platform.identityRegistryImplementation,
+                        platform.identityRegistryStorageImplementation,
+                        platform.trustedIssuersRegistryImplementation,
+                        platform.modularComplianceImplementation);
+                steps.tx(contracts.send("implementationAuthority.addAndUseTREXVersion",
+                        contracts.load(TREXImplementationAuthority::load, authority).addAndUseTREXVersion(version, implementations)));
                 platform.implementationAuthority = authority;
             });
             save(platform, adminAddress);
@@ -119,16 +155,28 @@ public class PlatformService {
             reused(steps, "Step 4: TREXGateway");
         } else {
             steps.run("Step 3: deploy ONCHAINID IdFactory + TREXFactory", () -> {
-                String identityImplementation = deployed(steps, contractClient.deployIdentityImplementation(admin, adminAddress));
-                String identityAuthority = deployed(steps, contractClient.deployIdentityImplementationAuthority(admin, identityImplementation));
-                platform.idFactory = deployed(steps, contractClient.deployIdFactory(admin, identityAuthority));
-                platform.trexFactory = deployed(steps, contractClient.deployTrexFactory(admin, platform.implementationAuthority, platform.idFactory));
-                steps.tx(contractClient.addTokenFactory(admin, platform.idFactory, platform.trexFactory));
+                // ONCHAINID Identity: the master copy of every identity proxy, behind its ImplementationAuthority
+                String identityImplementation = deployed(steps, contracts.deploy("Identity",
+                        (w, tm, gas) -> Identity.deploy(w, tm, gas, adminAddress, true)));
+                String identityAuthority = deployed(steps, contracts.deploy("ImplementationAuthority",
+                        (w, tm, gas) -> ImplementationAuthority.deploy(w, tm, gas, identityImplementation)));
+                platform.idFactory = deployed(steps, contracts.deploy("IdFactory",
+                        (w, tm, gas) -> IdFactory.deploy(w, tm, gas, identityAuthority)));
+                platform.trexFactory = deployed(steps, contracts.deploy("TREXFactory",
+                        (w, tm, gas) -> TREXFactory.deploy(w, tm, gas, artifactStore.trex("TREXFactory"),
+                                platform.implementationAuthority, platform.idFactory)));
+                // lets the TREXFactory create token identities
+                steps.tx(contracts.send("idFactory.addTokenFactory",
+                        contracts.load(IdFactory::load, platform.idFactory).addTokenFactory(platform.trexFactory)));
             });
             steps.run("Step 4: deploy TREXGateway (owns the factory)", () -> {
-                platform.gateway = deployed(steps, contractClient.deployTrexGateway(admin, platform.trexFactory));
-                steps.tx(contractClient.transferOwnership(admin, platform.trexFactory, platform.gateway));
-                steps.tx(contractClient.addDeployer(admin, platform.gateway, adminAddress));
+                // public deployments disabled: only approved deployers
+                platform.gateway = deployed(steps, contracts.deploy("TREXGateway",
+                        (w, tm, gas) -> TREXGateway.deploy(w, tm, gas, artifactStore.trex("TREXGateway"), platform.trexFactory, false)));
+                steps.tx(contracts.send("factory.transferOwnership",
+                        contracts.load(Ownable::load, platform.trexFactory).transferOwnership(platform.gateway)));
+                steps.tx(contracts.send("gateway.addDeployer",
+                        contracts.load(TREXGateway::load, platform.gateway).addDeployer(adminAddress)));
             });
             save(platform, adminAddress); // saved only when both steps are done: they are reused as a pair
         }
@@ -137,8 +185,12 @@ public class PlatformService {
             reused(steps, "Step 5: SupplyLimitModule");
         } else {
             steps.run("Step 5: deploy SupplyLimitModule + ModuleProxy", () -> {
-                String moduleImplementation = deployed(steps, contractClient.deploySupplyLimitModuleImplementation(admin));
-                platform.supplyLimitModule = deployed(steps, contractClient.deployModuleProxy(admin, moduleImplementation));
+                String moduleImplementation = deployed(steps, contracts.deploy("SupplyLimitModule", SupplyLimitModule::deploy));
+                // the proxy calls initialize() on the module while it is deployed
+                byte[] initialize = Numeric.hexStringToByteArray(
+                        contracts.load(SupplyLimitModule::load, moduleImplementation).initialize().encodeFunctionCall());
+                platform.supplyLimitModule = deployed(steps, contracts.deploy("ModuleProxy",
+                        (w, tm, gas) -> ModuleProxy.deploy(w, tm, gas, moduleImplementation, initialize)));
             });
             save(platform, adminAddress);
         }
@@ -146,8 +198,9 @@ public class PlatformService {
         if (platform.cashToken != null) {
             reused(steps, "Step 6a: MockCashToken (EURd)");
         } else {
-            steps.run("Step 6a: deploy MockCashToken (EURd)",
-                    () -> platform.cashToken = deployed(steps, contractClient.deployMockCashToken(admin, adminAddress)));
+            // test EURd, 6 decimals; only the admin can mint
+            steps.run("Step 6a: deploy MockCashToken (EURd)", () -> platform.cashToken = deployed(steps,
+                    contracts.deploy("MockCashToken", (w, tm, gas) -> MockCashToken.deploy(w, tm, gas, adminAddress))));
             save(platform, adminAddress);
         }
 
@@ -155,7 +208,7 @@ public class PlatformService {
             reused(steps, "Step 6b: DVDTransferManager");
         } else {
             steps.run("Step 6b: deploy DVDTransferManager",
-                    () -> platform.dvdManager = deployed(steps, contractClient.deployDvdTransferManager(admin)));
+                    () -> platform.dvdManager = deployed(steps, contracts.deploy("DVDTransferManager", DVDTransferManager::deploy)));
         }
 
         // Always save once at the end, so the file holds the complete platform even when everything was reused
@@ -191,11 +244,13 @@ public class PlatformService {
      * it, and the admin may deploy deals through the gateway.
      */
     private boolean isFactoryAndGatewayWired(PlatformContracts platform, String adminAddress) {
-        boolean wired = contractClient.getFactoryImplementationAuthority(platform.trexFactory).equalsIgnoreCase(platform.implementationAuthority)
-                && contractClient.getFactoryIdFactory(platform.trexFactory).equalsIgnoreCase(platform.idFactory)
-                && contractClient.getGatewayFactory(platform.gateway).equalsIgnoreCase(platform.trexFactory)
-                && contractClient.getOwner(platform.trexFactory).equalsIgnoreCase(platform.gateway)
-                && contractClient.isGatewayDeployer(platform.gateway, adminAddress);
+        TREXFactory factory = contracts.load(TREXFactory::load, platform.trexFactory);
+        TREXGateway gateway = contracts.load(TREXGateway::load, platform.gateway);
+        boolean wired = contracts.call(factory.getImplementationAuthority()).equalsIgnoreCase(platform.implementationAuthority)
+                && contracts.call(factory.getIdFactory()).equalsIgnoreCase(platform.idFactory)
+                && contracts.call(gateway.getFactory()).equalsIgnoreCase(platform.trexFactory)
+                && isOwnedBy(platform.trexFactory, platform.gateway)
+                && contracts.call(gateway.isDeployer(adminAddress));
         if (!wired) {
             log.warn("Saved factory {} / gateway {} are not fully set up: steps 3-4 will be deployed again",
                     platform.trexFactory, platform.gateway);
@@ -204,7 +259,7 @@ public class PlatformService {
     }
 
     private boolean isOwnedBy(String contractAddress, String expectedOwner) {
-        return contractClient.getOwner(contractAddress).equalsIgnoreCase(expectedOwner);
+        return contracts.call(contracts.load(Ownable::load, contractAddress).owner()).equalsIgnoreCase(expectedOwner);
     }
 
     /** True if every address is set and has contract code on-chain. */
@@ -213,7 +268,7 @@ public class PlatformService {
             if (address == null) {
                 return false;
             }
-            if (!contractClient.hasContractCode(address)) {
+            if (!chainClient.hasCode(address)) {
                 log.warn("Saved contract {} has no code on-chain: it will be deployed again", address);
                 return false;
             }
@@ -223,7 +278,7 @@ public class PlatformService {
 
     private void save(PlatformContracts platform, String adminAddress) {
         platform.admin = adminAddress;
-        platformStore.save(contractClient.chainId(), platform);
+        platformStore.save(chainClient.chainId(), platform);
     }
 
     private static void reused(StepRecorder steps, String stepName) {

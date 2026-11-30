@@ -29,16 +29,15 @@ import org.web3j.protocol.core.methods.response.EthBlock;
 import org.web3j.protocol.core.methods.response.EthCall;
 import org.web3j.protocol.core.methods.response.EthEstimateGas;
 import org.web3j.protocol.core.methods.response.EthSendTransaction;
-import org.web3j.protocol.core.methods.response.Log;
 import org.web3j.protocol.core.methods.response.TransactionReceipt;
 import org.web3j.protocol.http.HttpService;
 import org.web3j.utils.Numeric;
 
 /**
- * JSON-RPC access plus transaction sending for the bond backend. Every transaction is signed through a
- * {@link TxSigner} (KMS or private key), sent as an EIP-1559 transaction and awaited before returning,
- * which mirrors the sendAndWait helper of the hardhat scripts (including the retry on the
- * "in-flight transaction limit" / "gapped-nonce" errors some Sepolia nodes return for delegated accounts).
+ * JSON-RPC access plus transaction sending for the bond backend. The contract wrappers send through
+ * {@link SignerTransactionManager}, which uses this class: every transaction is signed through a {@link TxSigner}
+ * (KMS or private key) and sent as an EIP-1559 transaction, including the retry on the
+ * "in-flight transaction limit" / "gapped-nonce" errors some Sepolia nodes return for delegated accounts.
  */
 @Component
 public class ChainClient {
@@ -55,15 +54,21 @@ public class ChainClient {
     private static final long READ_RETRY_DELAY_MS = 1500;
 
     private final Map<String, Long> nextNonce = new ConcurrentHashMap<>();
+    /** Sent but not yet mined: tx hash -> the sender's nonce once it is mined. */
+    private final Map<String, PendingNonce> pendingNonces = new ConcurrentHashMap<>();
+
+    private record PendingNonce(String from, long nextNonce) {}
     /** Highest block of a transaction this client mined; reads never look at an older state than this. */
     private volatile BigInteger highestMinedBlock;
-    private Web3j web3j;
+    private final Web3j web3j;
     /** Underlying transport; used directly for eth_estimateGas with a block number (web3j has no such method). */
-    private HttpService httpService;
+    private final HttpService httpService;
     private Long chainId;
 
-    public ChainClient(AppProperties props) {
+    public ChainClient(AppProperties props, Web3j web3j, HttpService httpService) {
         this.props = props;
+        this.web3j = web3j;
+        this.httpService = httpService;
     }
 
     // ---------------------------------------------------------------- reads
@@ -183,32 +188,55 @@ public class ChainClient {
 
     // --------------------------------------------------------------- writes
 
-    /** Sends a contract call and waits until it is mined. */
-    public TxResult send(TxSigner signer, String to, String data, String label) {
-        return withRetry(label, () -> sendOnce(signer, to, data, label));
+    /**
+     * Signs and sends a contract call ({@code to} set) or a contract creation ({@code to} null) from the signer's
+     * account, with nonce, gas and fees filled in, and returns the transaction hash ({@link #awaitReceipt} waits for
+     * it). The contract wrappers send through here via {@link SignerTransactionManager}.
+     */
+    String submit(TxSigner signer, String to, String data, String label) {
+        return withRetry(label, () -> submitOnce(signer, to, data, label));
     }
 
-    /** Deploys a contract (creation bytecode + constructor args) and waits until its code is visible. */
-    public TxResult deploy(TxSigner signer, String creationData, String label) {
-        TxResult result = withRetry(label, () -> sendOnce(signer, null, creationData, label));
-        waitForCode(result.contractAddress());
-        return result;
-    }
-
-    private TxResult sendOnce(TxSigner signer, String to, String data, String label) {
+    private String submitOnce(TxSigner signer, String to, String data, String label) {
         try {
             String from = signer.address();
             BigInteger nonce = nextNonce(from);
             RawTransaction raw = buildTransaction(from, nonce, to, data, label);
 
             Sign.SignatureData signature = signer.signDigest(Hash.sha3(TransactionEncoder.encode(raw)));
-            String signedHex = Numeric.toHexString(TransactionEncoder.encode(raw, signature));
-            TxResult result = sendAndAwait(signedHex, label);
-            nextNonce.put(from.toLowerCase(), nonce.longValueExact() + 1);
-            return result;
+            String hash = sendRaw(Numeric.toHexString(TransactionEncoder.encode(raw, signature)), label);
+            // The local nonce moves on only once the transaction is mined (see awaitReceipt): one that is never mined
+            // leaves its nonce free for the next transaction.
+            pendingNonces.put(hash.toLowerCase(), new PendingNonce(from.toLowerCase(), nonce.longValueExact() + 1));
+            return hash;
         } catch (IOException e) {
             throw new ChainException(label + " failed: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Waits until the transaction is mined and returns its receipt, without checking its status (the caller does).
+     * Reads and gas estimates afterwards look at a block that includes it.
+     */
+    TransactionReceipt awaitReceipt(String hash) {
+        long deadline = System.currentTimeMillis() + props.chain().receiptTimeoutSeconds() * 1000;
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                Optional<TransactionReceipt> receipt = web3j().ethGetTransactionReceipt(hash).send().getTransactionReceipt();
+                if (receipt.isPresent()) {
+                    recordMinedBlock(receipt.get().getBlockNumber());
+                    PendingNonce pending = pendingNonces.remove(hash.toLowerCase());
+                    if (pending != null) {
+                        nextNonce.put(pending.from(), pending.nextNonce());
+                    }
+                    return receipt.get();
+                }
+                sleep(1500);
+            }
+        } catch (IOException e) {
+            throw new ChainException("eth_getTransactionReceipt failed for tx " + hash + ": " + e.getMessage(), e);
+        }
+        throw new ChainException("Transaction " + hash + " was not mined within " + props.chain().receiptTimeoutSeconds() + "s");
     }
 
     /**
@@ -258,7 +286,12 @@ public class ChainClient {
                     + "investor signed it (0x-hex, e.g. the output of ethers wallet.signTransaction), not the unsigned one.");
         }
         try {
-            return sendAndAwait(signedRawTransaction, label);
+            TransactionReceipt receipt = awaitReceipt(sendRaw(signedRawTransaction, label));
+            if (!receipt.isStatusOK()) {
+                throw new ChainException(label + " reverted on-chain (tx " + receipt.getTransactionHash() + ")");
+            }
+            log.info("{} mined: {}", label, receipt.getTransactionHash());
+            return TxResult.of(label, receipt);
         } catch (IOException e) {
             throw new ChainException(label + " failed: " + e.getMessage(), e);
         }
@@ -286,17 +319,13 @@ public class ChainClient {
         return RawTransaction.createTransaction(chainId(), nonce, gas, to == null ? "" : to, BigInteger.ZERO, data, tip, maxFee);
     }
 
-    private TxResult sendAndAwait(String signedHex, String label) throws IOException {
+    /** eth_sendRawTransaction; returns the transaction hash. */
+    private String sendRaw(String signedHex, String label) throws IOException {
         EthSendTransaction sent = web3j().ethSendRawTransaction(signedHex).send();
         if (sent.hasError()) {
             throw new ChainException(label + " rejected by the node: " + sent.getError().getMessage());
         }
-        String hash = sent.getTransactionHash();
-        TransactionReceipt receipt = awaitReceipt(hash, label);
-        log.info("{} mined: {}", label, hash);
-        recordMinedBlock(receipt.getBlockNumber());
-        return new TxResult(label, hash, receipt.getContractAddress(), receipt.getGasUsed(), receipt.getBlockNumber(),
-                receipt.getLogs());
+        return sent.getTransactionHash();
     }
 
     /**
@@ -359,21 +388,6 @@ public class ChainClient {
         return FALLBACK_TIP;
     }
 
-    private TransactionReceipt awaitReceipt(String hash, String label) throws IOException {
-        long deadline = System.currentTimeMillis() + props.chain().receiptTimeoutSeconds() * 1000;
-        while (System.currentTimeMillis() < deadline) {
-            Optional<TransactionReceipt> receipt = web3j().ethGetTransactionReceipt(hash).send().getTransactionReceipt();
-            if (receipt.isPresent()) {
-                if (!receipt.get().isStatusOK()) {
-                    throw new ChainException(label + " reverted on-chain (tx " + hash + ")");
-                }
-                return receipt.get();
-            }
-            sleep(1500);
-        }
-        throw new ChainException(label + " was not mined within " + props.chain().receiptTimeoutSeconds() + "s (tx " + hash + ")");
-    }
-
     /**
      * A load-balanced node may not serve freshly deployed code immediately; wait up to ~30s for it.
      * Checked at the same block as reads and gas estimates, so "code found" holds for the estimate that follows.
@@ -390,18 +404,6 @@ public class ChainClient {
         } catch (IOException e) {
             throw new ChainException("eth_getCode failed: " + e.getMessage(), e);
         }
-    }
-
-    /**
-     * Finds the first log of a mined transaction emitted by {@code contract} with the given topic0. Uses the logs of
-     * the receipt already received, so no second (possibly stale) receipt lookup is needed.
-     */
-    public Log findLog(TxResult transaction, String contract, String topic0) {
-        return transaction.logs().stream()
-                .filter(l -> l.getAddress().equalsIgnoreCase(contract))
-                .filter(l -> !l.getTopics().isEmpty() && l.getTopics().get(0).equalsIgnoreCase(topic0))
-                .findFirst()
-                .orElseThrow(() -> new ChainException("Event " + topic0 + " not found in tx " + transaction.hash()));
     }
 
     private void recordMinedBlock(BigInteger blockNumber) {
@@ -431,21 +433,21 @@ public class ChainClient {
         }
     }
 
-    private synchronized Web3j web3j() {
-        if (web3j == null) {
-            String url = props.chain().rpcUrl();
-            if (url == null || url.isBlank()) {
-                throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "SEPOLIA_RPC_URL is not configured");
-            }
-            httpService = new HttpService(url);
-            web3j = Web3j.build(httpService);
-        }
+    private Web3j web3j() {
+        requireRpcUrl();
         return web3j;
     }
 
-    private synchronized HttpService httpService() {
-        web3j(); // creates the transport on first use
+    private HttpService httpService() {
+        requireRpcUrl();
         return httpService;
+    }
+
+    private void requireRpcUrl() {
+        String url = props.chain().rpcUrl();
+        if (url == null || url.isBlank()) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "SEPOLIA_RPC_URL is not configured");
+        }
     }
 
     private static void sleep(long ms) {

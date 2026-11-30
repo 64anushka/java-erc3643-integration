@@ -17,7 +17,7 @@
 
   <properties>
     <java.version>21</java.version>
-    <web3j.version>4.12.2</web3j.version>
+    <web3j.version>4.12.3</web3j.version>
     <aws.sdk.version>2.28.16</aws.sdk.version>
   </properties>
 
@@ -56,6 +56,11 @@
       <groupId>software.amazon.awssdk</groupId>
       <artifactId>kms</artifactId>
     </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
@@ -63,6 +68,63 @@
       <plugin>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-maven-plugin</artifactId>
+      </plugin>
+      <!-- Generates typed Java contract wrappers (bondpoc.chain.contracts.*) from the bundled Hardhat artifacts
+           (ABI + bytecode JSON) at build time; nothing generated is committed. -->
+      <plugin>
+        <groupId>org.web3j</groupId>
+        <artifactId>web3j-maven-plugin</artifactId>
+        <version>4.12.3</version>
+        <executions>
+          <execution>
+            <id>generate-contract-wrappers</id>
+            <phase>generate-sources</phase>
+            <goals>
+              <goal>generate-sources</goal>
+            </goals>
+          </execution>
+        </executions>
+        <configuration>
+          <packageName>bondpoc.chain.contracts</packageName>
+          <sourceDestination>${project.build.directory}/generated-sources/web3j</sourceDestination>
+          <nativeJavaType>true</nativeJavaType>
+          <outputFormat>java</outputFormat>
+          <!-- No Solidity is compiled here (the artifacts are already compiled); this directory does not exist, so
+               the plugin never downloads solc. It logs "No Solidity contract found", which is expected. -->
+          <soliditySourceFiles>
+            <directory>${project.basedir}/src/main/solidity-none</directory>
+          </soliditySourceFiles>
+          <abiSourceFiles>
+            <directory>${project.basedir}/src/main/resources/artifacts</directory>
+            <includes>
+              <include>**/*.json</include>
+            </includes>
+            <excludes>
+              <!-- deployTREXSuite's struct (ClaimDetails has a uint256[][] field) crashes web3j codegen up to 6.1.0;
+                   these two are wrapped by hand in src/main/java/bondpoc/chain/contracts -->
+              <exclude>**/TREXFactory.json</exclude>
+              <exclude>**/TREXGateway.json</exclude>
+            </excludes>
+          </abiSourceFiles>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>build-helper-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>add-contract-wrappers</id>
+            <phase>generate-sources</phase>
+            <goals>
+              <goal>add-source</goal>
+            </goals>
+            <configuration>
+              <sources>
+                <source>${project.build.directory}/generated-sources/web3j</source>
+              </sources>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>

@@ -3,10 +3,13 @@ package bondpoc.service;
 import static bondpoc.model.Amounts.formatEurd;
 
 import bondpoc.api.ApiException;
-import bondpoc.chain.ContractClient;
-import bondpoc.chain.ContractClient.DvdTransferInitiation;
+import bondpoc.chain.ChainException;
+import bondpoc.chain.Contracts;
 import bondpoc.chain.SignerProvider;
-import bondpoc.chain.TxSigner;
+import bondpoc.chain.contracts.DVDTransferManager;
+import bondpoc.chain.contracts.IdentityRegistry;
+import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.Token;
 import bondpoc.dto.OperationResult;
 import bondpoc.dto.SettlementRequest;
 import java.math.BigInteger;
@@ -16,6 +19,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.web3j.crypto.Keys;
+import org.web3j.protocol.core.methods.response.TransactionReceipt;
+import org.web3j.utils.Numeric;
 
 /**
  * Settlement of bonds against EURd with one investor (delivery versus payment), done completely by B&D:
@@ -31,44 +37,50 @@ import org.springframework.stereotype.Service;
 public class SettlementService {
     private static final Logger log = LoggerFactory.getLogger(SettlementService.class);
 
-    private final ContractClient contractClient;
+    private final Contracts contracts;
     private final SignerProvider signerProvider;
     private final StateStore stateStore;
 
-    public SettlementService(ContractClient contractClient, SignerProvider signerProvider, StateStore stateStore) {
-        this.contractClient = contractClient;
+    public SettlementService(Contracts contracts, SignerProvider signerProvider, StateStore stateStore) {
+        this.contracts = contracts;
         this.signerProvider = signerProvider;
         this.stateStore = stateStore;
     }
 
     public OperationResult settle(SettlementRequest request) {
         DeploymentState deal = stateStore.require(request.tokenAddress());
-        TxSigner bndSigner = signerProvider.admin();
-        String bndAddress = bndSigner.address();
-        String investor = ContractClient.toChecksumAddress(request.investorAddress());
+        String bndAddress = signerProvider.admin().address();
+        String investor = Keys.toChecksumAddress(request.investorAddress());
         BigInteger bonds = BigInteger.valueOf(request.bonds());
         BigInteger cashAmountRaw = deal.pricePerBondRaw().multiply(bonds);
+        Token bondToken = contracts.load(Token::load, deal.token());
+        MockCashToken cashToken = contracts.load(MockCashToken::load, deal.cashToken());
+        DVDTransferManager dvd = contracts.load(DVDTransferManager::load, deal.dvd());
 
-        checkReadyToSettle(deal, bndAddress, investor, bonds, cashAmountRaw);
+        checkReadyToSettle(deal, bondToken, cashToken, bndAddress, investor, bonds, cashAmountRaw);
 
         StepRecorder steps = new StepRecorder();
 
-        // Step 11: B&D offers the bonds
+        // Step 11: B&D offers the bonds; the transfer id is read from the DVDTransferInitiated event
         String transferId = steps.run("Step 11: B&D initiates the DVD transfer", () -> {
-            DvdTransferInitiation initiation = contractClient.initiateDvdTransfer(bndSigner, deal.dvd(),
-                    deal.token(), bonds, investor, deal.cashToken(), cashAmountRaw);
-            steps.tx(initiation.transaction());
-            return initiation.transferId();
+            String label = "dvd.initiateDVDTransfer";
+            TransactionReceipt receipt = contracts.receipt(label,
+                    dvd.initiateDVDTransfer(deal.token(), bonds, investor, deal.cashToken(), cashAmountRaw));
+            steps.tx(Contracts.mined(label, receipt));
+            var initiated = DVDTransferManager.getDVDTransferInitiatedEvents(receipt);
+            if (initiated.isEmpty()) {
+                throw new ChainException("DVDTransferInitiated event not found in tx " + receipt.getTransactionHash());
+            }
+            return Numeric.toHexString(initiated.get(0).transferID);
         });
+        byte[] transferIdBytes = Numeric.hexStringToByteArray(transferId);
 
         // Step 12: B&D executes the swap (bonds -> investor, EURd -> B&D, atomically)
         try {
-            steps.run("Step 12: B&D executes takeDVDTransfer (atomic bonds <-> EURd swap)", () -> {
-                steps.tx(contractClient.takeDvdTransfer(bndSigner, deal.dvd(), transferId));
-                return null;
-            });
+            steps.run("Step 12: B&D executes takeDVDTransfer (atomic bonds <-> EURd swap)",
+                    () -> steps.tx(contracts.send("dvd.takeDVDTransfer", dvd.takeDVDTransfer(transferIdBytes))));
         } catch (RuntimeException swapFailed) {
-            cancelOffer(bndSigner, deal, transferId);
+            cancelOffer(dvd, transferId, transferIdBytes);
             throw new ApiException(HttpStatus.BAD_GATEWAY, "The swap failed, nothing was exchanged and the offer "
                     + transferId + " was cancelled: " + swapFailed.getMessage());
         }
@@ -78,10 +90,10 @@ public class SettlementService {
         details.put("investor", investor);
         details.put("bonds", bonds);
         details.put("cashAmountEurd", formatEurd(cashAmountRaw));
-        details.put("investorBondBalance", contractClient.balanceOf(deal.token(), investor));
-        details.put("investorCashBalanceEurd", formatEurd(contractClient.balanceOf(deal.cashToken(), investor)));
-        details.put("bndBondBalance", contractClient.balanceOf(deal.token(), bndAddress));
-        details.put("bndCashBalanceEurd", formatEurd(contractClient.balanceOf(deal.cashToken(), bndAddress)));
+        details.put("investorBondBalance", contracts.call(bondToken.balanceOf(investor)));
+        details.put("investorCashBalanceEurd", formatEurd(contracts.call(cashToken.balanceOf(investor))));
+        details.put("bndBondBalance", contracts.call(bondToken.balanceOf(bndAddress)));
+        details.put("bndCashBalanceEurd", formatEurd(contracts.call(cashToken.balanceOf(bndAddress))));
         return new OperationResult("Settled: " + bonds + " bonds sent to " + investor + " for "
                 + formatEurd(cashAmountRaw) + " EURd", details, steps.steps);
     }
@@ -89,28 +101,28 @@ public class SettlementService {
     // ================================================================== helpers
 
     /** Everything the swap needs, checked before the first transaction is sent. */
-    private void checkReadyToSettle(DeploymentState deal, String bndAddress, String investor, BigInteger bonds,
-                                    BigInteger cashAmountRaw) {
-        if (!contractClient.isWhitelisted(deal.identityRegistry(), investor)) {
+    private void checkReadyToSettle(DeploymentState deal, Token bondToken, MockCashToken cashToken, String bndAddress,
+                                    String investor, BigInteger bonds, BigInteger cashAmountRaw) {
+        if (!contracts.call(contracts.load(IdentityRegistry::load, deal.identityRegistry()).contains(investor))) {
             throw new ApiException(HttpStatus.BAD_REQUEST, investor + " is not whitelisted in the identity registry of this deal");
         }
-        BigInteger bndBonds = contractClient.balanceOf(deal.token(), bndAddress);
+        BigInteger bndBonds = contracts.call(bondToken.balanceOf(bndAddress));
         if (bndBonds.compareTo(bonds) < 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "B&D holds " + bndBonds + " bonds but " + bonds
                     + " are needed - call POST /api/bonds/mint first");
         }
-        BigInteger bndBondAllowance = contractClient.allowance(deal.token(), bndAddress, deal.dvd());
+        BigInteger bndBondAllowance = contracts.call(bondToken.allowance(bndAddress, deal.dvd()));
         if (bndBondAllowance.compareTo(bonds) < 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "B&D has approved only " + bndBondAllowance
                     + " bonds to the DVD manager but " + bonds + " are needed - POST /api/bonds/mint approves the "
                     + "DVD manager for all of B&D's bonds");
         }
-        BigInteger investorCash = contractClient.balanceOf(deal.cashToken(), investor);
+        BigInteger investorCash = contracts.call(cashToken.balanceOf(investor));
         if (investorCash.compareTo(cashAmountRaw) < 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Investor holds " + formatEurd(investorCash) + " EURd but "
                     + formatEurd(cashAmountRaw) + " EURd are needed");
         }
-        BigInteger investorCashAllowance = contractClient.allowance(deal.cashToken(), investor, deal.dvd());
+        BigInteger investorCashAllowance = contracts.call(cashToken.allowance(investor, deal.dvd()));
         if (investorCashAllowance.compareTo(cashAmountRaw) < 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Investor " + investor + " has approved only "
                     + formatEurd(investorCashAllowance) + " EURd to the DVD manager but " + formatEurd(cashAmountRaw)
@@ -120,9 +132,9 @@ public class SettlementService {
     }
 
     /** Best effort: if the swap failed, do not leave an open offer behind. */
-    private void cancelOffer(TxSigner bndSigner, DeploymentState deal, String transferId) {
+    private void cancelOffer(DVDTransferManager dvd, String transferId, byte[] transferIdBytes) {
         try {
-            contractClient.cancelDvdTransfer(bndSigner, deal.dvd(), transferId);
+            contracts.send("dvd.cancelDVDTransfer", dvd.cancelDVDTransfer(transferIdBytes));
         } catch (RuntimeException cancelFailed) {
             log.warn("Could not cancel DVD transfer {}: {}", transferId, cancelFailed.getMessage());
         }

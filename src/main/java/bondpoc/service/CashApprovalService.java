@@ -4,14 +4,18 @@ import static bondpoc.model.Amounts.eurdToRaw;
 import static bondpoc.model.Amounts.formatEurd;
 
 import bondpoc.api.ApiException;
+import bondpoc.chain.ChainClient;
 import bondpoc.chain.ChainClient.UnsignedTransaction;
-import bondpoc.chain.ContractClient;
+import bondpoc.chain.Contracts;
 import bondpoc.chain.TxResult;
+import bondpoc.chain.contracts.IdentityRegistry;
+import bondpoc.chain.contracts.MockCashToken;
 import bondpoc.dto.CashApprovalRequest;
 import bondpoc.dto.CashApprovalResponse;
 import java.math.BigInteger;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.web3j.crypto.Keys;
 
 /**
  * Step 10 for investors whose private key the backend does not have: the investor approves its EURd to the
@@ -25,36 +29,42 @@ import org.springframework.stereotype.Service;
  */
 @Service
 public class CashApprovalService {
-    private final ContractClient contractClient;
+    private final Contracts contracts;
+    private final ChainClient chainClient;
     private final StateStore stateStore;
 
-    public CashApprovalService(ContractClient contractClient, StateStore stateStore) {
-        this.contractClient = contractClient;
+    public CashApprovalService(Contracts contracts, ChainClient chainClient, StateStore stateStore) {
+        this.contracts = contracts;
+        this.chainClient = chainClient;
         this.stateStore = stateStore;
     }
 
     public CashApprovalResponse buildApproval(CashApprovalRequest request) {
         DeploymentState deal = stateStore.require(request.tokenAddress());
-        String investor = ContractClient.toChecksumAddress(request.investorAddress());
+        String investor = Keys.toChecksumAddress(request.investorAddress());
         BigInteger amountRaw = approvalAmount(request, deal);
+        MockCashToken cashToken = contracts.load(MockCashToken::load, deal.cashToken());
 
-        if (!contractClient.isWhitelisted(deal.identityRegistry(), investor)) {
+        if (!contracts.call(contracts.load(IdentityRegistry::load, deal.identityRegistry()).contains(investor))) {
             throw new ApiException(HttpStatus.BAD_REQUEST, investor + " is not whitelisted in the deal " + deal.tokenName()
                     + ", so it could not take part in the settlement");
         }
-        if (contractClient.ethBalance(investor).signum() == 0) {
+        if (chainClient.balance(investor).signum() == 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Investor " + investor + " has no ETH to pay the gas of the approval - fund it first");
         }
 
-        UnsignedTransaction transaction = contractClient.buildApproveTransaction(investor, deal.cashToken(), deal.dvd(), amountRaw);
+        // The same approve(spender, amount) call, built for the investor to sign in its own wallet
+        String approveCall = cashToken.approve(deal.dvd(), amountRaw).encodeFunctionCall();
+        UnsignedTransaction transaction = chainClient.buildUnsignedTransaction(investor, deal.cashToken(), approveCall,
+                "approve(" + deal.dvd() + ")");
         return new CashApprovalResponse(
                 investor,
                 deal.cashToken(),
                 deal.dvd(),
                 formatEurd(amountRaw),
                 amountRaw.toString(),
-                formatEurd(contractClient.allowance(deal.cashToken(), investor, deal.dvd())),
-                formatEurd(contractClient.balanceOf(deal.cashToken(), investor)),
+                formatEurd(contracts.call(cashToken.allowance(investor, deal.dvd()))),
+                formatEurd(contracts.call(cashToken.balanceOf(investor))),
                 transaction,
                 "Sign 'transaction' with the investor wallet " + investor + ". Either let the wallet send it, or send the "
                         + "signed transaction to POST /api/transactions/broadcast. Then call POST /api/settlements.");
@@ -62,7 +72,7 @@ public class CashApprovalService {
 
     /** Sends a transaction the investor signed and waits until it is mined. */
     public TxResult broadcast(String signedTransaction) {
-        return contractClient.broadcastSignedTransaction(signedTransaction);
+        return chainClient.broadcast(signedTransaction);
     }
 
     /** The EURd to approve: bonds x price of the deal, or the given amountEurd. Exactly one of them must be set. */

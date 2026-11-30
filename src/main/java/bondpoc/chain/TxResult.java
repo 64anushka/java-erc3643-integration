@@ -1,13 +1,13 @@
 package bondpoc.chain;
 
-import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.math.BigInteger;
-import java.util.List;
-import org.web3j.protocol.core.methods.response.Log;
+import org.web3j.protocol.core.methods.response.TransactionReceipt;
 
-/**
- * A mined transaction. {@code contractAddress} is only set for deployments. {@code logs} are the events of the
- * receipt (kept so events can be read without fetching the receipt again; not shown in API responses).
- */
-public record TxResult(String label, String hash, String contractAddress, BigInteger gasUsed, BigInteger blockNumber,
-                       @JsonIgnore List<Log> logs) {}
+/** A mined transaction. {@code contractAddress} is only set for deployments. */
+public record TxResult(String label, String hash, String contractAddress, BigInteger gasUsed, BigInteger blockNumber) {
+
+    public static TxResult of(String label, TransactionReceipt receipt) {
+        return new TxResult(label, receipt.getTransactionHash(), receipt.getContractAddress(), receipt.getGasUsed(),
+                receipt.getBlockNumber());
+    }
+}

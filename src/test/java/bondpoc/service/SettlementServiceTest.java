@@ -1,0 +1,115 @@
+package bondpoc.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import bondpoc.api.ApiException;
+import bondpoc.chain.Contracts;
+import bondpoc.chain.SignerProvider;
+import bondpoc.chain.TxSigner;
+import bondpoc.chain.contracts.DVDTransferManager;
+import bondpoc.chain.contracts.IdentityRegistry;
+import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.Token;
+import bondpoc.dto.SettlementRequest;
+import java.math.BigInteger;
+import java.time.Instant;
+import java.util.List;
+import java.util.function.Supplier;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
+import org.web3j.crypto.Keys;
+import org.web3j.protocol.core.RemoteFunctionCall;
+
+/** The settlement checks everything before the first transaction: a failed check must send nothing. */
+@ExtendWith(MockitoExtension.class)
+class SettlementServiceTest {
+    private static final String BND = "0x1111111111111111111111111111111111111111";
+    private static final String TOKEN = "0x2222222222222222222222222222222222222222";
+    private static final String DVD = "0x3333333333333333333333333333333333333333";
+    private static final String CASH = "0x4444444444444444444444444444444444444444";
+    private static final String REGISTRY = "0x5555555555555555555555555555555555555555";
+    private static final String INVESTOR = Keys.toChecksumAddress("0x70997970c51812dc3a010c7d01b50e0d17dc79c8");
+    private static final BigInteger PRICE = BigInteger.valueOf(99_900_000); // 99.9 EURd
+    private static final long BONDS = 10;
+
+    @Mock private Contracts contracts;
+    @Mock private SignerProvider signerProvider;
+    @Mock private StateStore stateStore;
+    @Mock private Token bondToken;
+    @Mock private MockCashToken cashToken;
+    @Mock private IdentityRegistry registry;
+    @Mock private DVDTransferManager dvd;
+    @InjectMocks private SettlementService settlementService;
+
+    @BeforeEach
+    void setUp() {
+        TxSigner bnd = mock(TxSigner.class);
+        when(bnd.address()).thenReturn(BND);
+        when(signerProvider.admin()).thenReturn(bnd);
+        when(stateStore.require(TOKEN)).thenReturn(deal());
+        when(contracts.<Token>load(any(), eq(TOKEN))).thenReturn(bondToken);
+        when(contracts.<MockCashToken>load(any(), eq(CASH))).thenReturn(cashToken);
+        when(contracts.<IdentityRegistry>load(any(), eq(REGISTRY))).thenReturn(registry);
+        when(contracts.<DVDTransferManager>load(any(), eq(DVD))).thenReturn(dvd);
+    }
+
+    @Test
+    void rejectsAnInvestorThatIsNotWhitelisted() {
+        returns(() -> registry.contains(INVESTOR), false);
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("is not whitelisted")
+                .satisfies(e -> assertThat(((ApiException) e).status()).isEqualTo(HttpStatus.BAD_REQUEST));
+        verify(contracts, never()).send(any(), any());
+        verify(contracts, never()).receipt(any(), any());
+    }
+
+    @Test
+    void rejectsAnInvestorThatHasNotApprovedEnoughCash() {
+        BigInteger cash = PRICE.multiply(BigInteger.valueOf(BONDS));
+        returns(() -> registry.contains(INVESTOR), true);
+        returns(() -> bondToken.balanceOf(BND), BigInteger.valueOf(BONDS));
+        returns(() -> bondToken.allowance(BND, DVD), BigInteger.valueOf(BONDS));
+        returns(() -> cashToken.balanceOf(INVESTOR), cash);
+        returns(() -> cashToken.allowance(INVESTOR, DVD), cash.subtract(BigInteger.ONE));
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("the investor must approve first");
+        verify(contracts, never()).send(any(), any());
+        verify(contracts, never()).receipt(any(), any());
+    }
+
+    private void settle() {
+        settlementService.settle(new SettlementRequest(TOKEN, INVESTOR.toLowerCase(), BONDS));
+    }
+
+    /**
+     * Stubs a wrapper read, e.g. {@code returns(() -> token.balanceOf(x), 10)}: the (mocked) wrapper method returns a call
+     * object, and {@code contracts.call(thatCall)} returns {@code value}.
+     */
+    @SuppressWarnings("unchecked")
+    private <T> void returns(Supplier<RemoteFunctionCall<T>> wrapperMethod, T value) {
+        RemoteFunctionCall<T> read = mock(RemoteFunctionCall.class);
+        when(wrapperMethod.get()).thenReturn(read);
+        when(contracts.call(read)).thenReturn(value);
+    }
+
+    private static DeploymentState deal() {
+        return new DeploymentState(BND, null, null, null, null, null, CASH, DVD, TOKEN, REGISTRY, null, "Bond", "BND",
+                5000, PRICE, List.of(BND, INVESTOR), List.of(INVESTOR), Instant.now());
+    }
+}

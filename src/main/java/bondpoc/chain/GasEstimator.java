@@ -1,14 +1,19 @@
 package bondpoc.chain;
 
-import static bondpoc.chain.Abi.addr;
-import static bondpoc.chain.Abi.bool;
+import static bondpoc.chain.Contracts.ZERO_ADDRESS;
 
-import bondpoc.chain.ContractClient.TrexSuiteRequest;
+import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.TREXGateway;
+import bondpoc.chain.contracts.TREXGateway.TokenDetails;
 import bondpoc.model.PlatformContracts;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.springframework.stereotype.Component;
+import org.web3j.abi.FunctionEncoder;
+import org.web3j.abi.datatypes.Address;
+import org.web3j.abi.datatypes.Bool;
 import org.web3j.abi.datatypes.Type;
 import org.web3j.utils.Numeric;
 
@@ -62,41 +67,47 @@ public class GasEstimator {
     private static final long GAS_PER_INITCODE_WORD = 2;
     private static final long CONSTRUCTOR_ALLOWANCE_GAS = 150_000;
 
+    /** The six T-REX implementation contracts deployed in step 1. */
+    private static final List<String> TREX_IMPLEMENTATION_CONTRACTS = List.of(
+            "Token", "ClaimTopicsRegistry", "TrustedIssuersRegistry", "IdentityRegistryStorage", "IdentityRegistry", "ModularCompliance");
+
     private final ChainClient chainClient;
+    private final Contracts contracts;
     private final ArtifactStore artifactStore;
 
-    public GasEstimator(ChainClient chainClient, ArtifactStore artifactStore) {
+    public GasEstimator(ChainClient chainClient, Contracts contracts, ArtifactStore artifactStore) {
         this.chainClient = chainClient;
+        this.contracts = contracts;
         this.artifactStore = artifactStore;
     }
 
     /**
      * @param platform       the platform after the reuse check: every null address will be deployed in this run
      * @param adminAddress   the wallet that sends every transaction
-     * @param deal           the deal to deploy (its supply limit module may be null if it is deployed in this run)
+     * @param tokenDetails   the deal to deploy, or null while its supply limit module does not exist yet
      * @param whitelistSize  number of wallets registered in step 8
      * @param investors      wallets funded with EURd after step 8
      * @param fundingPerWallet EURd minted to each investor (raw units)
      */
-    public GasEstimate estimateDeployment(PlatformContracts platform, String adminAddress, TrexSuiteRequest deal,
+    public GasEstimate estimateDeployment(PlatformContracts platform, String adminAddress, TokenDetails tokenDetails,
                                           int whitelistSize, List<String> investors, BigInteger fundingPerWallet) {
         List<GasLineItem> items = new ArrayList<>();
 
         // Step 1: implementation contracts
         if (!platform.hasImplementations()) {
-            for (String contractName : ContractClient.TREX_IMPLEMENTATION_CONTRACTS) {
+            for (String contractName : TREX_IMPLEMENTATION_CONTRACTS) {
                 items.add(simulateDeployment(adminAddress, artifactStore.trexArtifact(contractName)));
             }
         }
         // Step 2: implementation authority
         if (platform.implementationAuthority == null) {
             items.add(simulateDeployment(adminAddress, artifactStore.trexArtifact("TREXImplementationAuthority"),
-                    bool(true), addr(ContractClient.ZERO_ADDRESS), addr(ContractClient.ZERO_ADDRESS)));
+                    new Bool(true), new Address(ZERO_ADDRESS), new Address(ZERO_ADDRESS)));
             items.add(budget("implementationAuthority.addAndUseTREXVersion", ADD_TREX_VERSION_GAS));
         }
         // Steps 3 + 4: factories and gateway
         if (!platform.hasFactoriesAndGateway()) {
-            items.add(simulateDeployment(adminAddress, artifactStore.onchainIdArtifact("Identity"), addr(adminAddress), bool(true)));
+            items.add(simulateDeployment(adminAddress, artifactStore.onchainIdArtifact("Identity"), new Address(adminAddress), new Bool(true)));
             items.add(estimateFromBytecodeSize(artifactStore.onchainIdArtifact("ImplementationAuthority"), 1));
             items.add(estimateFromBytecodeSize(artifactStore.onchainIdArtifact("IdFactory"), 1));
             items.add(estimateFromBytecodeSize(artifactStore.trexArtifact("TREXFactory"), 2));
@@ -112,15 +123,16 @@ public class GasEstimator {
         }
         // Step 6: cash token and DVD manager
         if (platform.cashToken == null) {
-            items.add(simulateDeployment(adminAddress, artifactStore.trexArtifact("MockCashToken"), addr(adminAddress)));
+            items.add(simulateDeployment(adminAddress, artifactStore.trexArtifact("MockCashToken"), new Address(adminAddress)));
         }
         if (platform.dvdManager == null) {
             items.add(simulateDeployment(adminAddress, artifactStore.trexArtifact("DVDTransferManager")));
         }
 
         // Step 7: the deal - simulated exactly when the gateway and the supply limit module already exist
-        if (platform.gateway != null && deal.supplyLimitModuleAddress() != null) {
-            items.add(simulateCall(adminAddress, platform.gateway, ContractClient.deployTrexSuiteCallData(deal), "gateway.deployTREXSuite"));
+        if (platform.gateway != null && tokenDetails != null) {
+            items.add(simulateCall(adminAddress, platform.gateway,
+                    TREXGateway.encodeDeployTREXSuite(tokenDetails, TREXGateway.ClaimDetails.none()), "gateway.deployTREXSuite"));
         } else {
             items.add(budget("gateway.deployTREXSuite", DEPLOY_TREX_SUITE_GAS));
         }
@@ -131,7 +143,9 @@ public class GasEstimator {
         for (String investor : investors) {
             String label = "cashToken.mint(" + investor + ")";
             if (platform.cashToken != null) {
-                items.add(simulateCall(adminAddress, platform.cashToken, ContractClient.mintCallData(investor, fundingPerWallet), label));
+                String mint = contracts.load(MockCashToken::load, platform.cashToken)
+                        .mint(investor, fundingPerWallet).encodeFunctionCall();
+                items.add(simulateCall(adminAddress, platform.cashToken, mint, label));
             } else {
                 items.add(budget(label, CASH_MINT_GAS));
             }
@@ -146,7 +160,7 @@ public class GasEstimator {
     /** Asks the node to simulate a deployment; falls back to the bytecode-size estimate if that fails. */
     private GasLineItem simulateDeployment(String deployer, ArtifactStore.Artifact artifact, Type<?>... constructorArgs) {
         try {
-            String creationData = Abi.creation(artifact.creationBytecode(), constructorArgs);
+            String creationData = artifact.creationBytecode() + FunctionEncoder.encodeConstructor(Arrays.asList(constructorArgs));
             return new GasLineItem("deploy " + artifact.contractName(), chainClient.estimateGas(deployer, null, creationData), "eth_estimateGas");
         } catch (ChainException e) {
             return estimateFromBytecodeSize(artifact, constructorArgs.length);
