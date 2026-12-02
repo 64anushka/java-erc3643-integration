@@ -53,6 +53,8 @@ public class FakeEthNode implements AutoCloseable {
     public final List<ObjectNode> chainLogs = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** Number of eth_getLogs requests received. */
     public int getLogsCalls;
+    /** If set, eth_getLogs answers with this JSON-RPC error message. */
+    public volatile String getLogsError;
     /** Number of eth_newFilter requests received. */
     public int newFilterCalls;
 
@@ -143,6 +145,9 @@ public class FakeEthNode implements AutoCloseable {
             case "eth_getTransactionReceipt" -> receipts.get(params.get(0).asText().toLowerCase());
             case "eth_getLogs" -> {
                 getLogsCalls++;
+                if (getLogsError != null) {
+                    throw new IllegalStateException(getLogsError);
+                }
                 yield getLogs(params.get(0));
             }
             case "eth_newFilter" -> {

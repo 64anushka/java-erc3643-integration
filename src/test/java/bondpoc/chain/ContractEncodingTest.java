@@ -190,7 +190,7 @@ class ContractEncodingTest {
         HttpService http = new HttpService("http://127.0.0.1:1");
         Web3j web3j = Web3j.build(http);
         ChainClient chain = new ChainClient(new AppProperties(new AppProperties.Chain("http://127.0.0.1:1", 5, null, null), null, null, null, null), web3j, http);
-        ChainAwareGasProvider gas = new ChainAwareGasProvider(chain, new AppProperties.Gas("dynamic", List.of(), BigDecimal.ONE, 2, 25, 0, BigDecimal.ONE));
+        ChainAwareGasProvider gas = new ChainAwareGasProvider(chain, web3j, new AppProperties.Gas("dynamic", List.of(), BigDecimal.ONE, 25, 0, BigDecimal.ONE));
         TransactionManager tm = new SignerTransactionManager(chain, web3j, () -> {
             throw new IllegalStateException("offline");
         }, gas);
