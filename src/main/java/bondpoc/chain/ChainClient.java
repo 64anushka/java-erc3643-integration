@@ -37,7 +37,10 @@ import org.web3j.utils.Numeric;
  * JSON-RPC access plus transaction sending for the bond backend. The contract wrappers send through
  * {@link SignerTransactionManager}, which uses this class: every transaction is signed through a {@link TxSigner}
  * (KMS or private key) and sent as an EIP-1559 transaction, including the retry on the
- * "in-flight transaction limit" / "gapped-nonce" errors some Sepolia nodes return for delegated accounts.
+ * "in-flight transaction limit" / "gapped-nonce" errors some public nodes return for delegated accounts.
+ *
+ * <p>This class decides no gas: it sends transactions with the {@link GasSettings} it is given, which
+ * {@link ChainAwareGasProvider} decides. It only provides the raw reads for that (eth_estimateGas, latest block).
  */
 @Component
 public class ChainClient {
@@ -47,7 +50,6 @@ public class ChainClient {
             List.of("in-flight transaction limit reached", "gapped-nonce tx from delegated accounts");
     private static final int MAX_ATTEMPTS = 6;
     private static final long BASE_DELAY_MS = 3000;
-    private static final BigInteger FALLBACK_TIP = BigInteger.valueOf(1_500_000_000L);
 
     private final AppProperties props;
     private static final int READ_ATTEMPTS = 20;
@@ -148,27 +150,15 @@ public class ChainClient {
         waitForCode(address);
     }
 
-    /**
-     * Current EIP-1559 fees. Transactions are sent with maxPriorityFeePerGas = {@code priorityFeePerGas} and
-     * maxFeePerGas = 2 * baseFee + tip, so {@link #maxFeePerGas()} is the most one unit of gas can cost.
-     */
-    public record FeeQuote(BigInteger baseFeePerGas, BigInteger priorityFeePerGas) {
-        /** What a unit of gas costs right now (base fee + tip). */
-        public BigInteger expectedFeePerGas() {
-            return baseFeePerGas.add(priorityFeePerGas);
-        }
+    /** Base fee and gas limit of the latest block (the inputs of the gas decisions). */
+    public record LatestBlock(BigInteger baseFeePerGas, BigInteger gasLimit) {}
 
-        /** The cap the transactions are signed with; the base fee can rise up to this before a tx is rejected. */
-        public BigInteger maxFeePerGas() {
-            return baseFeePerGas.multiply(BigInteger.TWO).add(priorityFeePerGas);
-        }
-    }
-
-    public FeeQuote feeQuote() {
+    public LatestBlock latestBlock() {
         try {
             EthBlock.Block latest = web3j().ethGetBlockByNumber(DefaultBlockParameterName.LATEST, false).send().getBlock();
-            BigInteger baseFee = latest.getBaseFeePerGas() != null ? latest.getBaseFeePerGas() : BigInteger.ZERO;
-            return new FeeQuote(baseFee, priorityFee());
+            return new LatestBlock(
+                    latest.getBaseFeePerGas() != null ? latest.getBaseFeePerGas() : BigInteger.ZERO,
+                    latest.getGasLimit());
         } catch (IOException e) {
             throw new ChainException("Reading the latest block failed: " + e.getMessage(), e);
         }
@@ -180,7 +170,12 @@ public class ChainClient {
      */
     public BigInteger estimateGas(String from, String to, String data) {
         try {
-            return estimateGas(from, to, data, "gas estimate");
+            if (to != null) {
+                // Every call goes to a contract. If the node serving us has not seen it yet (e.g. a token created by
+                // the factory one block ago), the estimate would price a plain transfer and the tx would run out of gas.
+                waitForCode(to);
+            }
+            return estimateGas(from, to, data, to == null ? "contract deployment" : "call to " + to);
         } catch (IOException e) {
             throw new ChainException("eth_estimateGas failed: " + e.getMessage(), e);
         }
@@ -190,18 +185,18 @@ public class ChainClient {
 
     /**
      * Signs and sends a contract call ({@code to} set) or a contract creation ({@code to} null) from the signer's
-     * account, with nonce, gas and fees filled in, and returns the transaction hash ({@link #awaitReceipt} waits for
-     * it). The contract wrappers send through here via {@link SignerTransactionManager}.
+     * account with the given (complete) gas, and returns the transaction hash ({@link #awaitReceipt} waits for it).
+     * The contract wrappers send through here via {@link SignerTransactionManager}.
      */
-    String submit(TxSigner signer, String to, String data, String label) {
-        return withRetry(label, () -> submitOnce(signer, to, data, label));
+    String submit(TxSigner signer, String to, String data, String label, GasSettings gas) {
+        return withRetry(label, () -> submitOnce(signer, to, data, label, gas));
     }
 
-    private String submitOnce(TxSigner signer, String to, String data, String label) {
+    private String submitOnce(TxSigner signer, String to, String data, String label, GasSettings gas) {
         try {
             String from = signer.address();
             BigInteger nonce = nextNonce(from);
-            RawTransaction raw = buildTransaction(from, nonce, to, data, label);
+            RawTransaction raw = buildTransaction(nonce, to, data, gas);
 
             Sign.SignatureData signature = signer.signDigest(Hash.sha3(TransactionEncoder.encode(raw)));
             String hash = sendRaw(Numeric.toHexString(TransactionEncoder.encode(raw, signature)), label);
@@ -250,11 +245,14 @@ public class ChainClient {
             String maxFeePerGas, String maxPriorityFeePerGas, String type,
             String unsignedRawTransaction, String signingHash) {}
 
-    /** Builds (but does not sign or send) a contract call from {@code from}, with nonce, gas and fees filled in. */
-    public UnsignedTransaction buildUnsignedTransaction(String from, String to, String data, String label) {
+    /**
+     * Builds (but does not sign or send) a contract call from {@code from} with the next nonce and the given gas
+     * (from {@link ChainAwareGasProvider#forTransaction}).
+     */
+    public UnsignedTransaction buildUnsignedTransaction(String from, String to, String data, String label, GasSettings gas) {
         try {
             BigInteger nonce = BigInteger.valueOf(minedCount(from));
-            RawTransaction raw = buildTransaction(from, nonce, to, data, label);
+            RawTransaction raw = buildTransaction(nonce, to, data, gas);
             byte[] unsigned = TransactionEncoder.encode(raw);
             Transaction1559 fields = (Transaction1559) raw.getTransaction();
             return new UnsignedTransaction(
@@ -297,26 +295,13 @@ public class ChainClient {
         }
     }
 
-    /**
-     * Fills in gas (estimate + 25%) and EIP-1559 fees (tip, max fee = 2 x base fee + tip) for a call or deployment.
-     */
-    private RawTransaction buildTransaction(String from, BigInteger nonce, String to, String data, String label) throws IOException {
-        if (to != null) {
-            // Every call goes to a contract. If the node serving us has not seen it yet (e.g. a token created by
-            // the factory one block ago), eth_estimateGas would price a plain transfer and the tx would run out of gas.
-            waitForCode(to);
+    /** An EIP-1559 call or deployment with exactly the given gas (decided by {@link ChainAwareGasProvider}). */
+    private RawTransaction buildTransaction(BigInteger nonce, String to, String data, GasSettings gas) {
+        if (!gas.isComplete()) {
+            throw new IllegalArgumentException("Gas must be decided by the gas provider before sending: " + gas);
         }
-        EthBlock.Block latest = web3j().ethGetBlockByNumber(DefaultBlockParameterName.LATEST, false).send().getBlock();
-        BigInteger gas = estimateGas(from, to, data, label);
-        gas = gas.multiply(BigInteger.valueOf(125)).divide(BigInteger.valueOf(100));
-        if (latest.getGasLimit() != null && gas.compareTo(latest.getGasLimit()) > 0) {
-            gas = latest.getGasLimit();
-        }
-
-        BigInteger tip = priorityFee();
-        BigInteger baseFee = latest.getBaseFeePerGas() != null ? latest.getBaseFeePerGas() : BigInteger.ZERO;
-        BigInteger maxFee = baseFee.multiply(BigInteger.TWO).add(tip);
-        return RawTransaction.createTransaction(chainId(), nonce, gas, to == null ? "" : to, BigInteger.ZERO, data, tip, maxFee);
+        return RawTransaction.createTransaction(chainId(), nonce, gas.gasLimit(), to == null ? "" : to, BigInteger.ZERO,
+                data, gas.maxPriorityFeePerGas(), gas.maxFeePerGas());
     }
 
     /** eth_sendRawTransaction; returns the transaction hash. */
@@ -329,8 +314,8 @@ public class ChainClient {
     }
 
     /**
-     * Nonce = mined transaction count (never "pending"), bumped by a local counter after each send. Sepolia nodes
-     * answer "pending" nonce queries inconsistently for EIP-7702 delegated accounts, and every transaction here is
+     * Nonce = mined transaction count (never "pending"), bumped by a local counter after each send. Some public
+     * nodes answer "pending" nonce queries inconsistently for EIP-7702 delegated accounts, and every transaction here is
      * awaited before the next one is sent. If the node lags behind what was already sent, wait for it to catch up.
      */
     private BigInteger nextNonce(String from) throws IOException {
@@ -374,18 +359,6 @@ public class ChainClient {
             sleep(READ_RETRY_DELAY_MS);
         }
         throw new ChainException(label + " would fail (gas estimation): " + lastError);
-    }
-
-    private BigInteger priorityFee() {
-        try {
-            var res = web3j().ethMaxPriorityFeePerGas().send();
-            if (!res.hasError() && res.getMaxPriorityFeePerGas() != null && res.getMaxPriorityFeePerGas().signum() > 0) {
-                return res.getMaxPriorityFeePerGas();
-            }
-        } catch (Exception ignored) {
-            // fall through to the default tip
-        }
-        return FALLBACK_TIP;
     }
 
     /**
@@ -446,7 +419,7 @@ public class ChainClient {
     private void requireRpcUrl() {
         String url = props.chain().rpcUrl();
         if (url == null || url.isBlank()) {
-            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "SEPOLIA_RPC_URL is not configured");
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "EVM_RPC_URL is not configured");
         }
     }
 

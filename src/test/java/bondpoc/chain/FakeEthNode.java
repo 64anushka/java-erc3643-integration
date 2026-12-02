@@ -23,8 +23,9 @@ import org.web3j.crypto.TransactionDecoder;
  * mines each one immediately into a new block and returns a receipt. Reads ({@code eth_call}) are answered by a
  * function of the calldata that the test provides.
  */
-class FakeEthNode implements AutoCloseable {
-    static final long CHAIN_ID = 11155111;
+public class FakeEthNode implements AutoCloseable {
+    /** Chain id the node reports by default: a public chain, so dynamic gas applies. */
+    public static final long PUBLIC_CHAIN_ID = 11155111;
     static final long GAS_ESTIMATE = 100_000;
 
     private final ObjectMapper json = new ObjectMapper();
@@ -32,6 +33,13 @@ class FakeEthNode implements AutoCloseable {
     private final Map<String, Long> txCount = new HashMap<>();
     private final Map<String, ObjectNode> receipts = new HashMap<>();
     private long block = 100;
+
+    /** The chain id the node reports. */
+    public long chainId = PUBLIC_CHAIN_ID;
+    /** Number of eth_estimateGas requests received. */
+    int estimateGasCalls;
+    /** The request target of every HTTP request (an absolute URL when it came through a proxy). */
+    public final List<String> requestTargets = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     /** Every transaction the node accepted, in order. */
     final List<SignedRawTransaction> sent = new ArrayList<>();
@@ -41,12 +49,46 @@ class FakeEthNode implements AutoCloseable {
     Function<SignedRawTransaction, List<ObjectNode>> logs = tx -> List.of();
     /** When set, the next mined transaction reverts (status 0x0). */
     boolean revertNext;
+    /** Logs already on the chain, answered by eth_getLogs (filtered by block range, address and topic0). */
+    public final List<ObjectNode> chainLogs = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Number of eth_getLogs requests received. */
+    public int getLogsCalls;
+    /** Number of eth_newFilter requests received. */
+    public int newFilterCalls;
+
+    /** An eth_newFilter filter and the logs it already returned. */
+    private record InstalledFilter(JsonNode filter, java.util.Set<String> delivered) {}
+    private final Map<String, InstalledFilter> filters = new java.util.concurrent.ConcurrentHashMap<>();
+    private long lastFilterId;
+
+    /** Forgets every installed filter, like a public node does after a while ("filter not found"). */
+    public void dropFilters() {
+        filters.clear();
+    }
+
+    /** The fromBlock of every filter installed so far, in order. */
+    public final List<Long> filterFromBlocks = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** Gas estimates for calls to this address fail as if the call reverted. */
     String revertingAddress;
 
-    FakeEthNode() throws IOException {
+    /**
+     * When set, the node acts like an HTTP proxy that requires this Proxy-Authorization header: requests without it
+     * get 407 Proxy Authentication Required.
+     */
+    public String requiredProxyAuthorization;
+
+    public FakeEthNode() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
+            requestTargets.add(exchange.getRequestURI().toString());
+            if (requiredProxyAuthorization != null
+                    && !requiredProxyAuthorization.equals(exchange.getRequestHeaders().getFirst("Proxy-Authorization"))) {
+                exchange.getRequestBody().readAllBytes();
+                exchange.getResponseHeaders().add("Proxy-Authenticate", "Basic realm=\"proxy\"");
+                exchange.sendResponseHeaders(407, -1);
+                exchange.close();
+                return;
+            }
             JsonNode request = json.readTree(exchange.getRequestBody());
             ObjectNode response = json.createObjectNode().put("jsonrpc", "2.0");
             response.set("id", request.get("id"));
@@ -64,7 +106,7 @@ class FakeEthNode implements AutoCloseable {
         server.start();
     }
 
-    String url() {
+    public String url() {
         return "http://127.0.0.1:" + server.getAddress().getPort();
     }
 
@@ -83,13 +125,14 @@ class FakeEthNode implements AutoCloseable {
 
     private JsonNode handle(String method, JsonNode params) throws SignatureException {
         return switch (method) {
-            case "eth_chainId" -> json.valueToTree(hex(CHAIN_ID));
+            case "eth_chainId" -> json.valueToTree(hex(chainId));
             case "eth_blockNumber" -> json.valueToTree(hex(block));
             case "eth_maxPriorityFeePerGas" -> json.valueToTree(hex(1_000_000_000L));
             case "eth_getCode" -> json.valueToTree("0x6080");
             case "eth_getTransactionCount" -> json.valueToTree(hex(txCount.getOrDefault(params.get(0).asText().toLowerCase(), 0L)));
             case "eth_getBlockByNumber" -> latestBlock();
             case "eth_estimateGas" -> {
+                estimateGasCalls++;
                 if (params.get(0).path("to").asText("").equalsIgnoreCase(revertingAddress)) {
                     throw new IllegalStateException("execution reverted: not allowed");
                 }
@@ -98,6 +141,31 @@ class FakeEthNode implements AutoCloseable {
             case "eth_call" -> json.valueToTree(calls.apply(params.get(0).get("data").asText()));
             case "eth_sendRawTransaction" -> json.valueToTree(mine(params.get(0).asText()));
             case "eth_getTransactionReceipt" -> receipts.get(params.get(0).asText().toLowerCase());
+            case "eth_getLogs" -> {
+                getLogsCalls++;
+                yield getLogs(params.get(0));
+            }
+            case "eth_newFilter" -> {
+                newFilterCalls++;
+                filterFromBlocks.add(blockNumber(params.get(0).get("fromBlock")));
+                String id = hex(++lastFilterId);
+                filters.put(id, new InstalledFilter(params.get(0), new java.util.HashSet<>()));
+                yield json.valueToTree(id);
+            }
+            case "eth_getFilterLogs", "eth_getFilterChanges" -> {
+                InstalledFilter installed = filters.get(params.get(0).asText());
+                if (installed == null) {
+                    throw new IllegalStateException("filter not found"); // what a node says after dropping it
+                }
+                ArrayNode fresh = json.createArrayNode();
+                for (JsonNode log : getLogs(installed.filter())) {
+                    if (installed.delivered().add(log.get("transactionHash").asText() + "#" + log.get("logIndex").asText())) {
+                        fresh.add(log);
+                    }
+                }
+                yield fresh;
+            }
+            case "eth_uninstallFilter" -> json.valueToTree(filters.remove(params.get(0).asText()) != null);
             default -> throw new IllegalStateException("method not supported by the fake node: " + method);
         };
     }
@@ -152,9 +220,53 @@ class FakeEthNode implements AutoCloseable {
         return b;
     }
 
-    ObjectNode log(String address, List<String> topics, String data) {
+    public ObjectNode log(String address, List<String> topics, String data) {
         ObjectNode log = json.createObjectNode().put("address", address).put("data", data);
         topics.forEach(log.putArray("topics")::add);
         return log;
+    }
+
+    /** The chain head: eth_blockNumber answers this. */
+    public void setLatestBlock(long latestBlock) {
+        this.block = latestBlock;
+    }
+
+    /** Puts a log on the chain at {@code blockNumber} (found by eth_getLogs). */
+    public ObjectNode addChainLog(String address, List<String> topics, String data, long blockNumber, String txHash, int logIndex) {
+        ObjectNode log = log(address, topics, data);
+        log.put("blockNumber", hex(blockNumber)).put("blockHash", "0x" + "33".repeat(32)).put("transactionHash", txHash)
+                .put("transactionIndex", "0x0").put("logIndex", hex(logIndex)).put("removed", false);
+        chainLogs.add(log);
+        return log;
+    }
+
+    private long blockNumber(JsonNode tag) {
+        String value = tag == null ? "latest" : tag.asText();
+        return value.equals("latest") || value.equals("pending") ? block : Long.decode(value);
+    }
+
+    private ArrayNode getLogs(JsonNode filter) {
+        long from = blockNumber(filter.get("fromBlock"));
+        long to = blockNumber(filter.get("toBlock"));
+        List<String> addresses = new ArrayList<>();
+        JsonNode address = filter.get("address");
+        if (address != null && address.isArray()) {
+            address.forEach(a -> addresses.add(a.asText().toLowerCase()));
+        } else if (address != null && address.isTextual()) {
+            addresses.add(address.asText().toLowerCase());
+        }
+        JsonNode topics = filter.get("topics");
+        String topic0 = topics != null && topics.size() > 0 && topics.get(0).isTextual() ? topics.get(0).asText() : null;
+        ArrayNode result = json.createArrayNode();
+        for (ObjectNode log : chainLogs) {
+            long number = Long.decode(log.get("blockNumber").asText());
+            boolean inRange = number >= from && number <= to;
+            boolean addressMatches = addresses.isEmpty() || addresses.contains(log.get("address").asText().toLowerCase());
+            boolean topicMatches = topic0 == null || log.get("topics").get(0).asText().equalsIgnoreCase(topic0);
+            if (inRange && addressMatches && topicMatches) {
+                result.add(log);
+            }
+        }
+        return result;
     }
 }

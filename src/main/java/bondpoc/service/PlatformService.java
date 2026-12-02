@@ -102,7 +102,7 @@ public class PlatformService {
             platform.supplyLimitModule = null;
         }
         if (!sameAdmin || !allExist(platform.cashToken) || !isOwnedBy(platform.cashToken, adminAddress)) {
-            platform.cashToken = null; // only the owner can mint EURd
+            platform.cashToken = null; // only the owner can mint test cash
         }
         if (!sameAdmin || !allExist(platform.dvdManager)) {
             platform.dvdManager = null;
@@ -196,10 +196,10 @@ public class PlatformService {
         }
 
         if (platform.cashToken != null) {
-            reused(steps, "Step 6a: MockCashToken (EURd)");
+            reused(steps, "Step 6a: MockCashToken (test cash)");
         } else {
-            // test EURd, 6 decimals; only the admin can mint
-            steps.run("Step 6a: deploy MockCashToken (EURd)", () -> platform.cashToken = deployed(steps,
+            // test stablecoin (its decimals() are read from the contract later); only the admin can mint
+            steps.run("Step 6a: deploy MockCashToken (test cash)", () -> platform.cashToken = deployed(steps,
                     contracts.deploy("MockCashToken", (w, tm, gas) -> MockCashToken.deploy(w, tm, gas, adminAddress))));
             save(platform, adminAddress);
         }

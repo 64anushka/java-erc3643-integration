@@ -15,7 +15,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 /**
- * Runs the deployment in the background: on Sepolia it is ~25 transactions (several minutes), far longer
+ * Runs the deployment in the background: on a public chain it is ~25 transactions (several minutes), far longer
  * than an HTTP request should stay open. The client polls the job for per-step progress.
  */
 @Service

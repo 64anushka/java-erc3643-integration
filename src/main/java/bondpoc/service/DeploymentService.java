@@ -1,12 +1,13 @@
 package bondpoc.service;
 
-import static bondpoc.model.Amounts.eurdToRaw;
 import static bondpoc.model.Amounts.formatEth;
 import static bondpoc.model.Amounts.formatGwei;
 
 import static bondpoc.chain.Contracts.ZERO_ADDRESS;
 
 import bondpoc.api.ApiException;
+import bondpoc.chain.CashToken;
+import bondpoc.chain.CashTokens;
 import bondpoc.chain.ChainClient;
 import bondpoc.chain.Contracts;
 import bondpoc.chain.GasEstimator;
@@ -23,6 +24,7 @@ import bondpoc.chain.contracts.Token;
 import bondpoc.config.AppProperties;
 import bondpoc.dto.DeployRequest;
 import bondpoc.model.PlatformContracts;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -44,7 +46,7 @@ import org.web3j.utils.Numeric;
  *   steps 1-6   the shared platform - deployed once, reused afterwards (see {@link PlatformService})
  *   step 7      the deal: token, identity registry and compliance, through the gateway
  *   step 8      whitelist the wallets
- *   funding     mint EURd test cash to the investors
+ *   funding     mint test cash (the step 6 stablecoin) to the investors
  * </pre>
  * Minting bonds and settlement are separate calls ({@link BondService}, {@link SettlementService}).
  */
@@ -55,14 +57,16 @@ public class DeploymentService {
     private final Contracts contracts;
     private final ChainClient chainClient;
     private final GasEstimator gasEstimator;
+    private final CashTokens cashTokens;
     private final PlatformService platformService;
     private final SignerProvider signerProvider;
     private final StateStore stateStore;
     private final AppProperties appProperties;
 
-    public DeploymentService(Contracts contracts, ChainClient chainClient, GasEstimator gasEstimator,
+    public DeploymentService(Contracts contracts, ChainClient chainClient, GasEstimator gasEstimator, CashTokens cashTokens,
                              PlatformService platformService, SignerProvider signerProvider, StateStore stateStore,
                              AppProperties appProperties) {
+        this.cashTokens = cashTokens;
         this.contracts = contracts;
         this.chainClient = chainClient;
         this.gasEstimator = gasEstimator;
@@ -72,9 +76,15 @@ public class DeploymentService {
         this.appProperties = appProperties;
     }
 
-    /** The deal settings: values from the request, or the defaults from application.yml (app.deal.*). */
+    /**
+     * The deal settings: values from the request, or the defaults from application.yml (app.deal.*). The cash amounts
+     * are in whole cash tokens; {@link #inCashToken} converts them once the cash token (and its decimals) is known.
+     */
     private record DealSettings(String tokenName, String tokenSymbol, int decimals, long supplyLimit,
-                                BigInteger pricePerBondRaw, BigInteger fundingPerWalletRaw) {}
+                                BigDecimal pricePerBond, BigDecimal cashPerWallet) {}
+
+    /** The deal's cash amounts in raw units of the cash token. */
+    private record CashAmounts(CashToken token, BigInteger pricePerBondRaw, BigInteger cashPerWalletRaw) {}
 
     /** Wallets to whitelist (admin first) and the investors among them (everyone except the admin). */
     private record Whitelist(List<String> allWallets, List<String> investors) {}
@@ -92,6 +102,10 @@ public class DeploymentService {
 
         // ---- steps 1-6: the shared platform
         platformService.deployMissingContracts(platform, adminAddress, steps);
+
+        // The cash token exists now: convert the deal's cash amounts with its decimals() (checked in Step 0 already
+        // when the cash token was reused)
+        CashAmounts cash = inCashToken(platform.cashToken, deal);
 
         // ---- step 7: the deal (token, identity registry + storage, compliance and the token's identity)
         String tokenAddress = steps.run("Step 7: deploy the deal (gateway.deployTREXSuite)", () -> {
@@ -116,21 +130,21 @@ public class DeploymentService {
 
         // The deal is usable from here on: save it now, so a failure while funding does not lose it.
         Instant deployedAt = Instant.now();
-        stateStore.save(deploymentState(platform, adminAddress, deal, tokenAddress, identityRegistry, compliance,
+        stateStore.save(deploymentState(platform, adminAddress, deal, cash, tokenAddress, identityRegistry, compliance,
                 whitelist.allWallets(), List.of(), deployedAt));
 
-        // ---- funding: EURd test cash for every investor
+        // ---- funding: test cash for every investor
         List<String> funded = new ArrayList<>();
-        steps.run("Fund whitelisted wallets with EURd", () -> {
+        steps.run("Fund whitelisted wallets with " + cash.token().symbol(), () -> {
             MockCashToken cashToken = contracts.load(MockCashToken::load, platform.cashToken);
             for (String investor : whitelist.investors()) {
-                steps.tx(contracts.send("mint(" + investor + ")", cashToken.mint(investor, deal.fundingPerWalletRaw())));
+                steps.tx(contracts.send("mint(" + investor + ")", cashToken.mint(investor, cash.cashPerWalletRaw())));
                 funded.add(investor);
             }
         });
 
-        DeploymentState state = deploymentState(platform, adminAddress, deal, tokenAddress, identityRegistry, compliance,
-                whitelist.allWallets(), funded, deployedAt);
+        DeploymentState state = deploymentState(platform, adminAddress, deal, cash, tokenAddress, identityRegistry,
+                compliance, whitelist.allWallets(), funded, deployedAt);
         stateStore.save(state);
         return state;
     }
@@ -144,8 +158,14 @@ public class DeploymentService {
                 isBlank(request.tokenSymbol()) ? defaults.tokenSymbol() : request.tokenSymbol(),
                 defaults.decimals(),
                 request.supplyLimit() != null ? request.supplyLimit() : defaults.supplyLimit(),
-                eurdToRaw(request.pricePerBondEurd() != null ? request.pricePerBondEurd() : defaults.pricePerBondEurd()),
-                eurdToRaw(request.fundPerWalletEurd() != null ? request.fundPerWalletEurd() : defaults.fundPerWalletEurd()));
+                request.pricePerBond() != null ? request.pricePerBond() : defaults.pricePerBond(),
+                request.cashPerWallet() != null ? request.cashPerWallet() : defaults.cashPerWallet());
+    }
+
+    /** The deal's cash amounts in raw units, using the cash token's decimals() (rejects too many decimals). */
+    private CashAmounts inCashToken(String cashTokenAddress, DealSettings deal) {
+        CashToken token = cashTokens.get(cashTokenAddress);
+        return new CashAmounts(token, token.toRaw(deal.pricePerBond()), token.toRaw(deal.cashPerWallet()));
     }
 
     /** Admin first, then the requested wallets without duplicates (an identity can be registered only once). */
@@ -186,8 +206,11 @@ public class DeploymentService {
         // deployTREXSuite can only be simulated when the supply limit module it attaches already exists
         TokenDetails tokenDetails = platform.supplyLimitModule == null
                 ? null : tokenDetails(adminAddress, deal, platform.supplyLimitModule);
+        // A reused cash token: check the deal's amounts against its decimals now, before anything is sent. A new one is
+        // deployed in step 6; its mints are then budgeted instead of simulated.
+        BigInteger cashPerWalletRaw = platform.cashToken == null ? null : inCashToken(platform.cashToken, deal).cashPerWalletRaw();
         GasEstimate estimate = gasEstimator.estimateDeployment(platform, adminAddress, tokenDetails,
-                whitelist.allWallets().size(), whitelist.investors(), deal.fundingPerWalletRaw());
+                whitelist.allWallets().size(), whitelist.investors(), cashPerWalletRaw);
         BigInteger balance = chainClient.balance(adminAddress);
 
         Map<String, Object> details = new LinkedHashMap<>();
@@ -240,13 +263,14 @@ public class DeploymentService {
     }
 
     private static DeploymentState deploymentState(PlatformContracts platform, String adminAddress, DealSettings deal,
-                                                   String token, String identityRegistry, String compliance,
-                                                   List<String> whitelisted, List<String> funded, Instant deployedAt) {
+                                                   CashAmounts cash, String token, String identityRegistry,
+                                                   String compliance, List<String> whitelisted, List<String> funded,
+                                                   Instant deployedAt) {
         return new DeploymentState(
                 adminAddress, platform.implementationAuthority, platform.idFactory, platform.trexFactory, platform.gateway,
                 platform.supplyLimitModule, platform.cashToken, platform.dvdManager,
                 token, identityRegistry, compliance, deal.tokenName(), deal.tokenSymbol(), deal.supplyLimit(),
-                deal.pricePerBondRaw(), whitelisted, funded, deployedAt);
+                cash.pricePerBondRaw(), whitelisted, funded, deployedAt);
     }
 
     private static boolean isBlank(String value) {

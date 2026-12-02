@@ -20,10 +20,10 @@ public record DeploymentState(
         String tokenName,
         String tokenSymbol,
         long supplyLimit,
-        /** Price of one bond in EURd base units (6 decimals). */
+        /** Price of one bond in raw units of the cash token (its decimals() apply). */
         BigInteger pricePerBondRaw,
         /** Wallets registered in the identity registry (admin first). */
         List<String> whitelisted,
-        /** Wallets that were funded with EURd cash at deployment. */
+        /** Wallets that were funded with the cash token at deployment. */
         List<String> funded,
         Instant deployedAt) {}

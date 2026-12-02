@@ -3,3 +3,5 @@ deployment-state.json
 implementations-state.json
 .env
 .vscode/
+# embedded H2 database of the approval listener
+data/

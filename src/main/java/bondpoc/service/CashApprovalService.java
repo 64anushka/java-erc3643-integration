@@ -1,9 +1,9 @@
 package bondpoc.service;
 
-import static bondpoc.model.Amounts.eurdToRaw;
-import static bondpoc.model.Amounts.formatEurd;
-
 import bondpoc.api.ApiException;
+import bondpoc.chain.CashToken;
+import bondpoc.chain.CashTokens;
+import bondpoc.chain.ChainAwareGasProvider;
 import bondpoc.chain.ChainClient;
 import bondpoc.chain.ChainClient.UnsignedTransaction;
 import bondpoc.chain.Contracts;
@@ -18,8 +18,8 @@ import org.springframework.stereotype.Service;
 import org.web3j.crypto.Keys;
 
 /**
- * Step 10 for investors whose private key the backend does not have: the investor approves its EURd to the
- * DVD manager by signing the transaction in its own wallet.
+ * Step 10 for investors whose private key the backend does not have: the investor approves its cash tokens
+ * (stablecoin) to the DVD manager by signing the transaction in its own wallet.
  * <ol>
  *   <li>{@link #buildApproval} returns the unsigned approve transaction.</li>
  *   <li>The investor signs it, and either its wallet sends it, or the signed transaction is passed to
@@ -31,18 +31,24 @@ import org.web3j.crypto.Keys;
 public class CashApprovalService {
     private final Contracts contracts;
     private final ChainClient chainClient;
+    private final ChainAwareGasProvider gasProvider;
+    private final CashTokens cashTokens;
     private final StateStore stateStore;
 
-    public CashApprovalService(Contracts contracts, ChainClient chainClient, StateStore stateStore) {
+    public CashApprovalService(Contracts contracts, ChainClient chainClient, ChainAwareGasProvider gasProvider,
+                               CashTokens cashTokens, StateStore stateStore) {
         this.contracts = contracts;
         this.chainClient = chainClient;
+        this.gasProvider = gasProvider;
+        this.cashTokens = cashTokens;
         this.stateStore = stateStore;
     }
 
     public CashApprovalResponse buildApproval(CashApprovalRequest request) {
         DeploymentState deal = stateStore.require(request.tokenAddress());
         String investor = Keys.toChecksumAddress(request.investorAddress());
-        BigInteger amountRaw = approvalAmount(request, deal);
+        CashToken cash = cashTokens.get(deal.cashToken());
+        BigInteger amountRaw = approvalAmount(request, deal, cash);
         MockCashToken cashToken = contracts.load(MockCashToken::load, deal.cashToken());
 
         if (!contracts.call(contracts.load(IdentityRegistry::load, deal.identityRegistry()).contains(investor))) {
@@ -56,15 +62,17 @@ public class CashApprovalService {
         // The same approve(spender, amount) call, built for the investor to sign in its own wallet
         String approveCall = cashToken.approve(deal.dvd(), amountRaw).encodeFunctionCall();
         UnsignedTransaction transaction = chainClient.buildUnsignedTransaction(investor, deal.cashToken(), approveCall,
-                "approve(" + deal.dvd() + ")");
+                "approve(" + deal.dvd() + ")", gasProvider.forTransaction(investor, deal.cashToken(), approveCall));
         return new CashApprovalResponse(
                 investor,
                 deal.cashToken(),
+                cash.symbol(),
+                cash.decimals(),
                 deal.dvd(),
-                formatEurd(amountRaw),
+                cash.format(amountRaw),
                 amountRaw.toString(),
-                formatEurd(contracts.call(cashToken.allowance(investor, deal.dvd()))),
-                formatEurd(contracts.call(cashToken.balanceOf(investor))),
+                cash.format(contracts.call(cashToken.allowance(investor, deal.dvd()))),
+                cash.format(contracts.call(cashToken.balanceOf(investor))),
                 transaction,
                 "Sign 'transaction' with the investor wallet " + investor + ". Either let the wallet send it, or send the "
                         + "signed transaction to POST /api/transactions/broadcast. Then call POST /api/settlements.");
@@ -75,15 +83,18 @@ public class CashApprovalService {
         return chainClient.broadcast(signedTransaction);
     }
 
-    /** The EURd to approve: bonds x price of the deal, or the given amountEurd. Exactly one of them must be set. */
-    private static BigInteger approvalAmount(CashApprovalRequest request, DeploymentState deal) {
+    /**
+     * The cash to approve, in raw units: bonds x price of the deal, or the given cashAmount converted with the cash
+     * token's decimals(). Exactly one of them must be set.
+     */
+    private static BigInteger approvalAmount(CashApprovalRequest request, DeploymentState deal, CashToken cash) {
         boolean hasBonds = request.bonds() != null;
-        boolean hasAmount = request.amountEurd() != null;
+        boolean hasAmount = request.cashAmount() != null;
         if (hasBonds == hasAmount) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Give either bonds or amountEurd (exactly one of them)");
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Give either bonds or cashAmount (exactly one of them)");
         }
         return hasBonds
                 ? deal.pricePerBondRaw().multiply(BigInteger.valueOf(request.bonds()))
-                : eurdToRaw(request.amountEurd());
+                : cash.toRaw(request.cashAmount());
     }
 }

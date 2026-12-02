@@ -10,6 +10,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import bondpoc.api.ApiException;
+import bondpoc.chain.CashToken;
+import bondpoc.chain.CashTokens;
 import bondpoc.chain.Contracts;
 import bondpoc.chain.SignerProvider;
 import bondpoc.chain.TxSigner;
@@ -51,6 +53,7 @@ class SettlementServiceTest {
     @Mock private MockCashToken cashToken;
     @Mock private IdentityRegistry registry;
     @Mock private DVDTransferManager dvd;
+    @Mock private CashTokens cashTokens;
     @InjectMocks private SettlementService settlementService;
 
     @BeforeEach
@@ -63,6 +66,7 @@ class SettlementServiceTest {
         when(contracts.<MockCashToken>load(any(), eq(CASH))).thenReturn(cashToken);
         when(contracts.<IdentityRegistry>load(any(), eq(REGISTRY))).thenReturn(registry);
         when(contracts.<DVDTransferManager>load(any(), eq(DVD))).thenReturn(dvd);
+        when(cashTokens.get(CASH)).thenReturn(new CashToken(CASH, "EURd", 6));
     }
 
     @Test
@@ -88,6 +92,7 @@ class SettlementServiceTest {
 
         assertThatThrownBy(this::settle)
                 .isInstanceOf(ApiException.class)
+                .hasMessageContaining("approved only 998.999999 EURd") // formatted with the token's decimals and symbol
                 .hasMessageContaining("the investor must approve first");
         verify(contracts, never()).send(any(), any());
         verify(contracts, never()).receipt(any(), any());

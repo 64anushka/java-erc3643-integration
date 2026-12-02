@@ -23,6 +23,7 @@ import org.web3j.protocol.core.methods.response.TransactionReceipt;
 import org.web3j.protocol.exceptions.TransactionException;
 import org.web3j.tx.Contract;
 import org.web3j.tx.TransactionManager;
+import org.web3j.tx.gas.ContractEIP1559GasProvider;
 import org.web3j.tx.gas.ContractGasProvider;
 import org.web3j.utils.Numeric;
 
@@ -81,8 +82,13 @@ public class TREXGateway extends Contract {
     public RemoteCall<TransactionReceipt> deployTREXSuite(TokenDetails tokenDetails, ClaimDetails claimDetails) {
         String data = encodeDeployTREXSuite(tokenDetails, claimDetails);
         return new RemoteCall<>(() -> {
-            TransactionReceipt receipt = send(getContractAddress(), data, BigInteger.ZERO,
-                    gasProvider.getGasPrice(FUNC_DEPLOYTREXSUITE), gasProvider.getGasLimit(FUNC_DEPLOYTREXSUITE));
+            // same gas handling as the generated wrappers (Contract.executeTransaction): EIP-1559 when the provider is
+            TransactionReceipt receipt = gasProvider instanceof ContractEIP1559GasProvider eip1559 && eip1559.isEIP1559Enabled()
+                    ? sendEIP1559(eip1559.getChainId(), getContractAddress(), data, BigInteger.ZERO,
+                            eip1559.getGasLimit(FUNC_DEPLOYTREXSUITE), eip1559.getMaxPriorityFeePerGas(FUNC_DEPLOYTREXSUITE),
+                            eip1559.getMaxFeePerGas(FUNC_DEPLOYTREXSUITE))
+                    : send(getContractAddress(), data, BigInteger.ZERO,
+                            gasProvider.getGasPrice(FUNC_DEPLOYTREXSUITE), gasProvider.getGasLimit(FUNC_DEPLOYTREXSUITE));
             if (!receipt.isStatusOK()) {
                 throw new TransactionException("Transaction " + receipt.getTransactionHash()
                         + " has failed with status: " + receipt.getStatus(), receipt);

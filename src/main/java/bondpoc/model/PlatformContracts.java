@@ -44,7 +44,7 @@ public class PlatformContracts {
     // Step 5: compliance module limiting the number of bonds per deal
     public String supplyLimitModule;
 
-    // Step 6: test cash token (EURd) and the delivery-versus-payment swap contract
+    // Step 6: test cash token (stablecoin, e.g. EURd) and the delivery-versus-payment swap contract
     public String cashToken;
     @JsonAlias("dvd")
     public String dvdManager;

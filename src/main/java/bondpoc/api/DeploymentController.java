@@ -32,7 +32,7 @@ public class DeploymentController {
 
     @PostMapping
     @Operation(summary = "Deploy the platform + a deal, whitelist the wallets and fund them (steps 1-8)",
-            description = "Starts the deployment in the background and returns a job id immediately (it takes several minutes on Sepolia). "
+            description = "Starts the deployment in the background and returns a job id immediately (it takes several minutes on a public chain). "
                     + "Poll GET /api/deployments/jobs/{jobId} for per-step progress; the result contains all deployed addresses.")
     public ResponseEntity<Map<String, Object>> deploy(@Valid @RequestBody DeployRequest request) {
         JobService.Job job = jobs.startDeployment(request);

@@ -12,7 +12,7 @@ public record SettlementRequest(
         @Pattern(regexp = "^0x[0-9a-fA-F]{40}$", message = "must be a 0x-prefixed 40-hex-char address")
         String tokenAddress,
 
-        @Schema(description = "Whitelisted investor wallet that buys the bonds. It must have approved the EURd first "
+        @Schema(description = "Whitelisted investor wallet that buys the bonds. It must have approved the cash first "
                 + "(POST /api/settlements/cash-approval); it sends no transaction during settlement.",
                 example = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
         @NotBlank

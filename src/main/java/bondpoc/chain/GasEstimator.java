@@ -36,7 +36,7 @@ public class GasEstimator {
 
     /**
      * @param expectedCostWei    total gas x (base fee + tip): what the deployment should cost at today's fees
-     * @param requiredBalanceWei total gas x max fee (2 x base fee + tip): the balance needed so every transaction is
+     * @param requiredBalanceWei total gas x max fee (from the gas provider): the balance needed so every transaction is
      *                           accepted even if the base fee doubles during the deployment
      */
     public record GasEstimate(
@@ -72,11 +72,14 @@ public class GasEstimator {
             "Token", "ClaimTopicsRegistry", "TrustedIssuersRegistry", "IdentityRegistryStorage", "IdentityRegistry", "ModularCompliance");
 
     private final ChainClient chainClient;
+    private final ChainAwareGasProvider gasProvider;
     private final Contracts contracts;
     private final ArtifactStore artifactStore;
 
-    public GasEstimator(ChainClient chainClient, Contracts contracts, ArtifactStore artifactStore) {
+    public GasEstimator(ChainClient chainClient, ChainAwareGasProvider gasProvider, Contracts contracts,
+                        ArtifactStore artifactStore) {
         this.chainClient = chainClient;
+        this.gasProvider = gasProvider;
         this.contracts = contracts;
         this.artifactStore = artifactStore;
     }
@@ -86,8 +89,8 @@ public class GasEstimator {
      * @param adminAddress   the wallet that sends every transaction
      * @param tokenDetails   the deal to deploy, or null while its supply limit module does not exist yet
      * @param whitelistSize  number of wallets registered in step 8
-     * @param investors      wallets funded with EURd after step 8
-     * @param fundingPerWallet EURd minted to each investor (raw units)
+     * @param investors      wallets funded with the cash token after step 8
+     * @param fundingPerWallet cash minted to each investor (raw units); null when the cash token is deployed in this run
      */
     public GasEstimate estimateDeployment(PlatformContracts platform, String adminAddress, TokenDetails tokenDetails,
                                           int whitelistSize, List<String> investors, BigInteger fundingPerWallet) {
@@ -139,7 +142,7 @@ public class GasEstimator {
         // Step 8: the identity registry is created by step 7, so this call cannot be simulated yet
         items.add(budget("identityRegistry.batchRegisterIdentity (" + whitelistSize + " wallets)",
                 REGISTER_IDENTITIES_BASE_GAS + REGISTER_IDENTITY_PER_WALLET_GAS * whitelistSize));
-        // EURd funding
+        // cash token funding
         for (String investor : investors) {
             String label = "cashToken.mint(" + investor + ")";
             if (platform.cashToken != null) {
@@ -152,7 +155,7 @@ public class GasEstimator {
         }
 
         BigInteger totalGas = items.stream().map(GasLineItem::gas).reduce(BigInteger.ZERO, BigInteger::add);
-        ChainClient.FeeQuote fees = chainClient.feeQuote();
+        FeeQuote fees = gasProvider.feeQuote(); // the fees the transactions will actually be sent with
         return new GasEstimate(items, totalGas, fees.baseFeePerGas(), fees.priorityFeePerGas(), fees.maxFeePerGas(),
                 totalGas.multiply(fees.expectedFeePerGas()), totalGas.multiply(fees.maxFeePerGas()));
     }

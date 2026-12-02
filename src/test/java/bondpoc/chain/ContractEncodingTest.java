@@ -20,6 +20,7 @@ import bondpoc.chain.contracts.TREXImplementationAuthority;
 import bondpoc.chain.contracts.Token;
 import bondpoc.chain.contracts.TrustedIssuersRegistry;
 import bondpoc.config.AppProperties;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -44,7 +45,6 @@ import org.web3j.crypto.Hash;
 import org.web3j.protocol.Web3j;
 import org.web3j.protocol.http.HttpService;
 import org.web3j.tx.TransactionManager;
-import org.web3j.tx.gas.StaticGasProvider;
 import org.web3j.utils.Numeric;
 
 /**
@@ -189,10 +189,11 @@ class ContractEncodingTest {
     private static Contracts offlineContracts() {
         HttpService http = new HttpService("http://127.0.0.1:1");
         Web3j web3j = Web3j.build(http);
-        ChainClient chain = new ChainClient(new AppProperties(new AppProperties.Chain("http://127.0.0.1:1", 5), null, null, null, null), web3j, http);
+        ChainClient chain = new ChainClient(new AppProperties(new AppProperties.Chain("http://127.0.0.1:1", 5, null, null), null, null, null, null), web3j, http);
+        ChainAwareGasProvider gas = new ChainAwareGasProvider(chain, new AppProperties.Gas("dynamic", List.of(), BigDecimal.ONE, 2, 25, 0, BigDecimal.ONE));
         TransactionManager tm = new SignerTransactionManager(chain, web3j, () -> {
             throw new IllegalStateException("offline");
-        });
-        return new Contracts(web3j, tm, new StaticGasProvider(BigInteger.ZERO, BigInteger.ZERO), chain);
+        }, gas);
+        return new Contracts(web3j, tm, gas, chain);
     }
 }
