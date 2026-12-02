@@ -8,8 +8,8 @@ import bondpoc.chain.ChainException;
 import bondpoc.chain.Contracts;
 import bondpoc.chain.SignerProvider;
 import bondpoc.chain.contracts.DVDTransferManager;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.chain.contracts.IdentityRegistry;
-import bondpoc.chain.contracts.MockCashToken;
 import bondpoc.chain.contracts.Token;
 import bondpoc.dto.OperationResult;
 import bondpoc.dto.SettlementRequest;
@@ -60,7 +60,7 @@ public class SettlementService {
         BigInteger bonds = BigInteger.valueOf(request.bonds());
         BigInteger cashAmountRaw = deal.pricePerBondRaw().multiply(bonds);
         Token bondToken = contracts.load(Token::load, deal.token());
-        MockCashToken cashToken = contracts.load(MockCashToken::load, deal.cashToken());
+        ERC20 cashToken = contracts.load(ERC20::load, deal.cashToken());
         CashToken cash = cashTokens.get(deal.cashToken()); // symbol and decimals, read from the contract
         DVDTransferManager dvd = contracts.load(DVDTransferManager::load, deal.dvd());
 
@@ -113,7 +113,7 @@ public class SettlementService {
     // ================================================================== helpers
 
     /** Everything the swap needs, checked before the first transaction is sent. */
-    private void checkReadyToSettle(DeploymentState deal, Token bondToken, MockCashToken cashToken, CashToken cash,
+    private void checkReadyToSettle(DeploymentState deal, Token bondToken, ERC20 cashToken, CashToken cash,
                                     String bndAddress,
                                     String investor, BigInteger bonds, BigInteger cashAmountRaw) {
         if (!contracts.call(contracts.load(IdentityRegistry::load, deal.identityRegistry()).contains(investor))) {

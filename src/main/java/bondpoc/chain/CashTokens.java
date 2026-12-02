@@ -1,6 +1,6 @@
 package bondpoc.chain;
 
-import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.ERC20;
 import java.math.BigInteger;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -10,8 +10,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * Reads {@code decimals()} and {@code symbol()} of a cash token from the contract, once per address (an ERC-20's
- * decimals and symbol never change). The MockCashToken wrapper is used only for its ERC-20 ABI, so this works for any
- * ERC-20 stablecoin.
+ * decimals and symbol never change). The generic ERC20 wrapper works for any ERC-20 stablecoin.
  */
 @Component
 public class CashTokens {
@@ -31,7 +30,7 @@ public class CashTokens {
     }
 
     private CashToken read(String address) {
-        MockCashToken erc20 = contracts.load(MockCashToken::load, address);
+        ERC20 erc20 = contracts.load(ERC20::load, address);
         BigInteger decimals;
         try {
             decimals = contracts.call(erc20.decimals());

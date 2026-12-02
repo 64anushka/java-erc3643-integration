@@ -1,6 +1,6 @@
 package bondpoc.events;
 
-import bondpoc.chain.contracts.MockCashToken.ApprovalEventResponse;
+import bondpoc.chain.contracts.ERC20.ApprovalEventResponse;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;

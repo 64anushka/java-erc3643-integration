@@ -8,7 +8,7 @@ import static org.mockito.Mockito.when;
 import bondpoc.api.ApprovalEventController;
 import bondpoc.chain.ChainException;
 import bondpoc.chain.FakeEthNode;
-import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.config.AppProperties;
 import bondpoc.config.ApprovalListenerProperties;
 import bondpoc.service.DeploymentState;
@@ -173,8 +173,8 @@ class ApprovalListenerTest {
     void aReorgMarksTheEventRemovedAndQueriesHideIt() {
         listener = listener(150L, 99);
         ApprovalStore store = new ApprovalStore(repository);
-        assertThat(store.store(MockCashToken.getApprovalEventFromLog(log(false)))).isTrue();
-        assertThat(store.store(MockCashToken.getApprovalEventFromLog(log(true)))).isFalse();
+        assertThat(store.store(ERC20.getApprovalEventFromLog(log(false)))).isTrue();
+        assertThat(store.store(ERC20.getApprovalEventFromLog(log(true)))).isFalse();
 
         ApprovalEventController api = new ApprovalEventController(repository, listener);
         assertThat(api.list(null, null, null, false, 0, 20).getContent()).isEmpty();

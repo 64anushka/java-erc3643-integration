@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import bondpoc.chain.contracts.DVDTransferManager;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.chain.contracts.MockCashToken;
 import bondpoc.chain.contracts.Ownable;
 import bondpoc.chain.contracts.TREXGateway;
@@ -193,14 +194,15 @@ class ContractsFlowTest {
     @Test
     void sendsCallsWithIncreasingNoncesAndReadsResults() {
         String token = deployCashToken().contractAddress();
-        MockCashToken cash = contracts.load(MockCashToken::load, token);
+        ERC20 cash = contracts.load(ERC20::load, token);
+        MockCashToken mockCash = contracts.load(MockCashToken::load, token);
 
-        TxResult mint = contracts.send("mint", cash.mint(INVESTOR, BigInteger.valueOf(500)));
+        TxResult mint = contracts.send("mint", mockCash.mint(INVESTOR, BigInteger.valueOf(500)));
 
         SignedRawTransaction tx = node.sent.get(1);
         assertThat(tx.getNonce()).isOne();
         assertThat(tx.getTo()).isEqualToIgnoringCase(token);
-        assertThat("0x" + tx.getData()).isEqualTo(cash.mint(INVESTOR, BigInteger.valueOf(500)).encodeFunctionCall());
+        assertThat("0x" + tx.getData()).isEqualTo(mockCash.mint(INVESTOR, BigInteger.valueOf(500)).encodeFunctionCall());
         assertThat(mint.blockNumber()).isNotNull();
 
         node.calls = data -> data.startsWith("0x8da5cb5b") ? "0x" + word(Numeric.cleanHexPrefix(signer.address()))  // owner()

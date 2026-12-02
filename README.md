@@ -233,7 +233,7 @@ How it listens (`bondpoc.events.ApprovalListener`), chosen with `APPROVAL_LISTEN
 Both share one block checkpoint (table `sync_checkpoint`), so a restart continues where it stopped, and one store: an
 event received more than once (push + gap-fill, overlapping batches) is stored once (unique transaction hash + log
 index). RPC calls are retried with backoff (5 attempts, 0.5 s doubling to 10 s). `eth_getLogs` and the decoding of the
-logs into typed events use the generated `MockCashToken` wrapper.
+logs into typed events use the generic generated `ERC20` wrapper.
 
 Every poll interval the listener also checks the watched contracts: if a new deal was deployed, its contracts are
 scanned from `new-contract-lookback-blocks` (default 1000) before the last processed block (re-reading a block is

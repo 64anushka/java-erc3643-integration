@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import bondpoc.chain.contracts.ClaimTopicsRegistry;
 import bondpoc.chain.contracts.DVDTransferManager;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.chain.contracts.IdFactory;
 import bondpoc.chain.contracts.Identity;
 import bondpoc.chain.contracts.IdentityRegistry;
@@ -124,11 +125,9 @@ class ContractEncodingTest {
                 .isEqualTo(encode("contains(address)", new Address(B)));
 
         for (String token : List.of("bond", "cash")) {
-            var mint = token.equals("bond") ? contracts.load(Token::load, D).mint(C, AMOUNT) : contracts.load(MockCashToken::load, D).mint(C, AMOUNT);
-            var approve = token.equals("bond") ? contracts.load(Token::load, D).approve(C, AMOUNT) : contracts.load(MockCashToken::load, D).approve(C, AMOUNT);
-            var balanceOf = token.equals("bond") ? contracts.load(Token::load, D).balanceOf(C) : contracts.load(MockCashToken::load, D).balanceOf(C);
-            var allowance = token.equals("bond") ? contracts.load(Token::load, D).allowance(C, E) : contracts.load(MockCashToken::load, D).allowance(C, E);
-            assertThat(mint.encodeFunctionCall()).isEqualTo(encode("mint(address,uint256)", new Address(C), new Uint256(AMOUNT)));
+            var approve = token.equals("bond") ? contracts.load(Token::load, D).approve(C, AMOUNT) : contracts.load(ERC20::load, D).approve(C, AMOUNT);
+            var balanceOf = token.equals("bond") ? contracts.load(Token::load, D).balanceOf(C) : contracts.load(ERC20::load, D).balanceOf(C);
+            var allowance = token.equals("bond") ? contracts.load(Token::load, D).allowance(C, E) : contracts.load(ERC20::load, D).allowance(C, E);
             assertThat(approve.encodeFunctionCall()).isEqualTo(encode("approve(address,uint256)", new Address(C), new Uint256(AMOUNT)));
             assertThat(balanceOf.encodeFunctionCall()).isEqualTo(encode("balanceOf(address)", new Address(C)));
             assertThat(allowance.encodeFunctionCall()).isEqualTo(encode("allowance(address,address)", new Address(C), new Address(E)));
@@ -143,6 +142,8 @@ class ContractEncodingTest {
     @Test
     void settlementCallsAndEventMatch() {
         DVDTransferManager dvd = contracts.load(DVDTransferManager::load, D);
+        assertThat(EventEncoder.encode(ERC20.APPROVAL_EVENT))
+                .isEqualTo(keccak("Approval(address,address,uint256)"));
         assertThat(dvd.initiateDVDTransfer(A, BigInteger.TEN, B, C, AMOUNT).encodeFunctionCall())
                 .isEqualTo(encode("initiateDVDTransfer(address,uint256,address,address,uint256)",
                         new Address(A), new Uint256(BigInteger.TEN), new Address(B), new Address(C), new Uint256(AMOUNT)));

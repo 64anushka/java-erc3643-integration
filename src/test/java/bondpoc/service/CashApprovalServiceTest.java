@@ -15,8 +15,8 @@ import bondpoc.chain.CashTokens;
 import bondpoc.chain.ChainAwareGasProvider;
 import bondpoc.chain.ChainClient;
 import bondpoc.chain.Contracts;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.chain.contracts.IdentityRegistry;
-import bondpoc.chain.contracts.MockCashToken;
 import bondpoc.chain.contracts.Token;
 import bondpoc.dto.CashApprovalRequest;
 import java.math.BigInteger;
@@ -50,7 +50,7 @@ class CashApprovalServiceTest {
     @Mock private StateStore stateStore;
     @Mock private CashApprovalStore cashApprovals;
     @Mock private Token bondToken;
-    @Mock private MockCashToken cashToken;
+    @Mock private ERC20 cashToken;
     @Mock private IdentityRegistry registry;
     @InjectMocks private CashApprovalService service;
 
@@ -86,7 +86,7 @@ class CashApprovalServiceTest {
     @Test
     void anAmountThatIsWithinWhatB_AndDHoldsGoesOn() {
         returns(() -> bondToken.balanceOf(BND), BigInteger.valueOf(5000));
-        when(contracts.<MockCashToken>load(any(), eq(CASH))).thenReturn(cashToken);
+        when(contracts.<ERC20>load(any(), eq(CASH))).thenReturn(cashToken);
         when(contracts.<IdentityRegistry>load(any(), eq(REGISTRY))).thenReturn(registry);
         returns(() -> registry.contains(INVESTOR), false); // stops at the next check, i.e. the bonds check passed
 

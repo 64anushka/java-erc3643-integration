@@ -8,8 +8,8 @@ import bondpoc.chain.ChainClient;
 import bondpoc.chain.ChainClient.UnsignedTransaction;
 import bondpoc.chain.Contracts;
 import bondpoc.chain.TxResult;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.chain.contracts.IdentityRegistry;
-import bondpoc.chain.contracts.MockCashToken;
 import bondpoc.chain.contracts.Token;
 import bondpoc.dto.CashApprovalRequest;
 import bondpoc.dto.CashApprovalResponse;
@@ -55,7 +55,7 @@ public class CashApprovalService {
         if (request.bonds() != null) {
             checkBondsAvailable(deal, request.bonds());
         }
-        MockCashToken cashToken = contracts.load(MockCashToken::load, deal.cashToken());
+        ERC20 cashToken = contracts.load(ERC20::load, deal.cashToken());
 
         if (!contracts.call(contracts.load(IdentityRegistry::load, deal.identityRegistry()).contains(investor))) {
             throw new ApiException(HttpStatus.BAD_REQUEST, investor + " is not whitelisted in the deal " + deal.tokenName()
