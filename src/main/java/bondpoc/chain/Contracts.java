@@ -100,7 +100,7 @@ public class Contracts {
         } catch (ChainException e) {
             throw new ChainException(label + ": " + e.getMessage(), e);
         } catch (TransactionException e) {
-            throw new ChainException(label + " reverted transaction: " + e.getMessage(), e);
+            throw new ChainException(label + " reverted on-chain transaction: " + e.getMessage(), e);
         } catch (ContractCallException e) {
             throw new ChainException(label + " reverted contract-call: " + e.getMessage(), e);
         } catch (Exception e) {

@@ -238,7 +238,7 @@ class ContractsFlowTest {
 
         assertThatThrownBy(() -> contracts.send("dvd.takeDVDTransfer", dvd.takeDVDTransfer(Numeric.hexStringToByteArray(TRANSFER_ID))))
                 .isInstanceOf(ChainException.class)
-                .hasMessageStartingWith("dvd.takeDVDTransfer reverted on-chain");
+                .hasMessageStartingWith("dvd.takeDVDTransfer reverted on-chain transaction");
 
         // the hand-written deployTREXSuite path (ManagedTransaction.send) after the mined revert
         var tokenDetails = new TREXGateway.TokenDetails(signer.address(), "Bond", "BND", 0, Contracts.ZERO_ADDRESS,
