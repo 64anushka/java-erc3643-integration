@@ -1,6 +1,6 @@
 package bondpoc.events;
 
-import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.config.ApprovalListenerProperties;
 import java.math.BigInteger;
 import java.util.List;
@@ -21,7 +21,7 @@ import org.web3j.protocol.core.methods.response.Log;
 @Component
 public class ApprovalCatchUp {
     private static final Logger log = LoggerFactory.getLogger(ApprovalCatchUp.class);
-    static final String APPROVAL_TOPIC = EventEncoder.encode(MockCashToken.APPROVAL_EVENT);
+    static final String APPROVAL_TOPIC = EventEncoder.encode(ERC20.APPROVAL_EVENT);
 
     /** @param found approval logs returned by the node; @param stored those that were new */
     public record Result(int found, int stored) {}

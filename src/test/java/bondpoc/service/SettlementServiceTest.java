@@ -16,8 +16,8 @@ import bondpoc.chain.Contracts;
 import bondpoc.chain.SignerProvider;
 import bondpoc.chain.TxSigner;
 import bondpoc.chain.contracts.DVDTransferManager;
+import bondpoc.chain.contracts.ERC20;
 import bondpoc.chain.contracts.IdentityRegistry;
-import bondpoc.chain.contracts.MockCashToken;
 import bondpoc.chain.contracts.Token;
 import bondpoc.dto.SettlementRequest;
 import java.math.BigInteger;
@@ -50,7 +50,7 @@ class SettlementServiceTest {
     @Mock private SignerProvider signerProvider;
     @Mock private StateStore stateStore;
     @Mock private Token bondToken;
-    @Mock private MockCashToken cashToken;
+    @Mock private ERC20 cashToken;
     @Mock private IdentityRegistry registry;
     @Mock private DVDTransferManager dvd;
     @Mock private CashTokens cashTokens;
@@ -64,7 +64,7 @@ class SettlementServiceTest {
         when(signerProvider.admin()).thenReturn(bnd);
         when(stateStore.require(TOKEN)).thenReturn(deal());
         when(contracts.<Token>load(any(), eq(TOKEN))).thenReturn(bondToken);
-        when(contracts.<MockCashToken>load(any(), eq(CASH))).thenReturn(cashToken);
+        when(contracts.<ERC20>load(any(), eq(CASH))).thenReturn(cashToken);
         when(contracts.<IdentityRegistry>load(any(), eq(REGISTRY))).thenReturn(registry);
         when(contracts.<DVDTransferManager>load(any(), eq(DVD))).thenReturn(dvd);
         when(cashTokens.get(CASH)).thenReturn(new CashToken(CASH, "EURd", 6));

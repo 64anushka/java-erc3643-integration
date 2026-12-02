@@ -1,7 +1,7 @@
 package bondpoc.events;
 
-import bondpoc.chain.contracts.MockCashToken;
-import bondpoc.chain.contracts.MockCashToken.ApprovalEventResponse;
+import bondpoc.chain.contracts.ERC20;
+import bondpoc.chain.contracts.ERC20.ApprovalEventResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -24,7 +24,7 @@ public class ApprovalStore {
 
     /** Decodes the log with the generated wrapper and stores it. @return true if it was new */
     public boolean store(Log eventLog) {
-        return store(MockCashToken.getApprovalEventFromLog(eventLog));
+        return store(ERC20.getApprovalEventFromLog(eventLog));
     }
 
     /**
