@@ -1,81 +1,91 @@
 package bondpoc.events;
 
-import bondpoc.chain.ChainException;
-import bondpoc.chain.Contracts;
-import bondpoc.chain.contracts.MockCashToken;
-import bondpoc.chain.contracts.MockCashToken.ApprovalEventResponse;
 import bondpoc.config.AppProperties;
 import bondpoc.config.ApprovalListenerProperties;
 import bondpoc.service.DeploymentState;
 import bondpoc.service.StateStore;
 import io.reactivex.disposables.Disposable;
 import jakarta.annotation.PreDestroy;
-import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
-import org.web3j.abi.EventEncoder;
-import org.web3j.protocol.Web3j;
-import org.web3j.protocol.core.DefaultBlockParameter;
-import org.web3j.protocol.core.DefaultBlockParameterName;
-import org.web3j.protocol.core.methods.request.EthFilter;
-import org.web3j.protocol.core.methods.response.EthLog;
+import org.web3j.protocol.core.Request;
+import org.web3j.protocol.core.methods.response.EthSubscribe;
 import org.web3j.protocol.core.methods.response.Log;
+import org.web3j.protocol.websocket.WebSocketService;
+import org.web3j.protocol.websocket.events.LogNotification;
 
 /**
  * Stores the ERC-20 Approval events of the cash and bond token of every deployed deal (plus
  * app.approval-listener.extra-contracts).
  *
- * <p>The generated wrapper does the work: {@code approvalEventFlowable(filter)} installs an eth_newFilter for all
- * watched contracts, replays the logs since the start block, then polls for new ones every
- * app.approval-listener.poll-interval-ms, re-installs a filter the node dropped, and decodes every log into an
- * {@link ApprovalEventResponse}. This class only decides what to watch and from where, and stores the events.
+ * <p>Two ways to get the events (app.approval-listener.strategy):
+ * <ul>
+ *   <li><b>websocket</b> (needs app.approval-listener.ws-url): an {@code eth_subscribe("logs")} push subscription.
+ *       After a connection failure it reconnects with exponential backoff and, after every successful (re)connect,
+ *       fills the gap since the last processed block with an RPC catch-up;</li>
+ *   <li><b>polling</b>: every poll interval, {@link ApprovalCatchUp} reads {@code eth_getLogs} from the last processed
+ *       block to the chain head.</li>
+ * </ul>
+ * Both share the block checkpoint ({@link SyncCheckpointService}, so a restart resumes where it stopped) and
+ * {@link ApprovalStore} (an event received twice is stored once).
  *
- * <p>Every poll interval {@link #refresh()} subscribes again when the watched contracts changed (a new deal) or the
- * stream ended with an error. It then starts at the block of the newest stored event (on the first run: at
- * APPROVAL_LISTENER_START_BLOCK, or the current block), so nothing is missed; an event seen twice is stored once.
+ * <p>Every poll interval {@link #refresh()} also notices a new deal (changed watched contracts): the new contracts
+ * are scanned from a few blocks before the checkpoint (new-contract-lookback-blocks), and a WebSocket subscription is renewed for them. On the first
+ * run the listener starts at APPROVAL_LISTENER_START_BLOCK, or at the current block.
  */
 @Component
 public class ApprovalListener {
     private static final Logger log = LoggerFactory.getLogger(ApprovalListener.class);
-    private static final String APPROVAL_TOPIC = EventEncoder.encode(MockCashToken.APPROVAL_EVENT);
 
     private final ApprovalListenerProperties properties;
     private final AppProperties appProperties;
     private final StateStore stateStore;
-    private final Contracts contracts;
-    private final Web3j web3j;
     private final ApprovalEventRepository repository;
+    private final ApprovalStore store;
+    private final ApprovalCatchUp catchUp;
+    private final RpcLogFetcher fetcher;
+    private final SyncCheckpointService checkpoints;
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "approval-listener");
         thread.setDaemon(true);
         return thread;
     });
 
+    private final AtomicInteger reconnectAttempts = new AtomicInteger();
     private volatile boolean running;
+    private volatile boolean shuttingDown;
+    private volatile boolean reconnectPending;
+    private volatile WebSocketService wsService;
     private volatile Disposable subscription;
     private volatile List<String> watching = List.of();
-    private volatile BigInteger fromBlock;
+    private volatile Long fromBlock;
 
     public ApprovalListener(ApprovalListenerProperties properties, AppProperties appProperties, StateStore stateStore,
-                            Contracts contracts, Web3j web3j, ApprovalEventRepository repository) {
+                            ApprovalEventRepository repository, ApprovalStore store, ApprovalCatchUp catchUp,
+                            RpcLogFetcher fetcher, SyncCheckpointService checkpoints) {
         this.properties = properties;
         this.appProperties = appProperties;
         this.stateStore = stateStore;
-        this.contracts = contracts;
-        this.web3j = web3j;
         this.repository = repository;
+        this.store = store;
+        this.catchUp = catchUp;
+        this.fetcher = fetcher;
+        this.checkpoints = checkpoints;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -85,82 +95,210 @@ public class ApprovalListener {
             log.info("Approval listener not started ({})", properties.enabled() ? "EVM_RPC_URL is not configured" : "disabled");
             return;
         }
+        if ("websocket".equalsIgnoreCase(properties.strategy()) && !properties.useWebSocket()) {
+            log.warn("Approval listener: strategy is websocket but EVM_WS_URL is not configured, polling instead");
+        }
         running = true;
+        log.info("Approval listener starting ({})", properties.useWebSocket() ? "websocket" : "polling every "
+                + properties.pollIntervalMs() + " ms");
         scheduler.scheduleWithFixedDelay(() -> {
             try {
                 refresh();
+            } catch (HeadNotReachedException e) {
+                log.debug("Approval listener: {}; asking again on the next poll", e.getMessage());
             } catch (Exception e) {
-                log.warn("Approval listener: subscribing failed, retrying on the next poll: {}", e.getMessage());
+                log.warn("Approval listener: {}, retrying on the next poll", e.getMessage());
             }
         }, 0, properties.pollIntervalMs(), TimeUnit.MILLISECONDS);
     }
 
-    /** (Re)subscribes if the watched contracts changed or the stream ended. Package-private for tests. */
+    /**
+     * One round of the listener: notices a changed set of watched contracts, then polls (polling) or makes sure the
+     * subscription is up (websocket). Package-private for tests.
+     */
     synchronized void refresh() {
         List<String> addresses = watchedContracts();
-        Disposable current = subscription;
-        if (current != null && !current.isDisposed() && addresses.equals(watching)) {
-            return;
-        }
-        stopSubscription();
         if (addresses.isEmpty()) {
+            closeConnection();
+            watching = List.of();
             return; // nothing deployed yet
         }
-        fromBlock = resumeBlock();
-        // approvalEventFlowable(filter) only uses the filter, so one wrapper serves all watched contracts
-        subscription = contracts.load(MockCashToken::load, addresses.get(0))
-                .approvalEventFlowable(approvalFilter(DefaultBlockParameter.valueOf(fromBlock), DefaultBlockParameterName.LATEST, addresses))
-                .subscribe(this::store, error -> log.warn("Approval listener: stream ended ({}), resubscribing", error.getMessage()));
+        initialiseCheckpoint();
+
+        List<String> previous = watching;
+        boolean changed = !previous.isEmpty() && !addresses.equals(previous);
+        if (changed) {
+            List<String> added = new ArrayList<>(addresses);
+            added.removeAll(previous);
+            if (!added.isEmpty()) {
+                // a new deal: its first approvals may be slightly older than the checkpoint, so scan a bit further back
+                catchUp.catchUpFrom(added, newContractsStartBlock(), false);
+            }
+        }
         watching = addresses;
-        log.info("Approval listener: watching {} contract(s) from block {}", addresses.size(), fromBlock);
+
+        if (properties.useWebSocket()) {
+            if (changed) {
+                closeConnection();
+                reconnectAttempts.set(0);
+                connect();
+            } else if (subscription == null && !reconnectPending) {
+                connect();
+            }
+        } else {
+            catchUp.catchUpToLatest(addresses, properties.startBlock());
+        }
     }
 
-    /** The newest stored event's block (re-reading it is harmless), else this run's start, the configured start or now. */
-    private BigInteger resumeBlock() {
-        BigInteger newestStored = repository.findFirstByOrderByBlockNumberDesc()
-                .map(event -> BigInteger.valueOf(event.getBlockNumber())).orElse(null);
-        if (newestStored != null || fromBlock != null) {
-            return newestStored == null ? fromBlock : fromBlock == null ? newestStored : newestStored.max(fromBlock);
-        }
-        if (properties.startBlock() != null) {
-            return BigInteger.valueOf(properties.startBlock());
-        }
-        try {
-            return web3j.ethBlockNumber().send().getBlockNumber();
-        } catch (IOException e) {
-            throw new ChainException("eth_blockNumber failed: " + e.getMessage(), e);
+    /** First run: start at the configured block, or just before the current one, so the current block is included. */
+    private void initialiseCheckpoint() {
+        var checkpoint = checkpoints.lastProcessedBlock();
+        if (checkpoint.isPresent()) {
+            if (fromBlock == null) {
+                fromBlock = checkpoint.get() + 1;
+            }
+        } else if (properties.startBlock() != null) {
+            fromBlock = properties.startBlock();
+        } else {
+            long head = fetcher.latestBlockNumber();
+            checkpoints.advance(Math.max(head - 1, 0));
+            fromBlock = head;
         }
     }
 
     /**
-     * Stores an event once (unique transaction hash + log index). A log the node reports as removed (chain
-     * reorganisation) marks the stored event as removed.
-     *
-     * @return true if it was new
+     * Where a newly watched contract is scanned from: app.approval-listener.new-contract-lookback-blocks before the
+     * checkpoint (the deal was deployed shortly before it was noticed). Deliberately not the newest stored event: that
+     * can be days old, and public nodes have pruned logs that old.
      */
-    boolean store(ApprovalEventResponse approval) {
-        ApprovalEvent event = ApprovalEvent.of(approval);
-        var stored = repository.findByTransactionHashAndLogIndex(event.getTransactionHash(), event.getLogIndex());
-        if (stored.isPresent()) {
-            if (event.isRemoved() && !stored.get().isRemoved()) {
-                stored.get().markRemoved();
-                repository.save(stored.get());
-                log.warn("Approval {}#{} was removed by a chain reorganisation", event.getTransactionHash(), event.getLogIndex());
-            }
-            return false;
-        }
-        if (event.isRemoved()) {
-            return false;
+    private long newContractsStartBlock() {
+        long checkpoint = checkpoints.lastProcessedBlock().orElse(0L);
+        return Math.max(checkpoint + 1 - properties.newContractLookbackBlocks(), 0);
+    }
+
+    // ================================================================== websocket
+
+    private synchronized void connect() {
+        reconnectPending = false;
+        if (shuttingDown) {
+            return;
         }
         try {
-            repository.save(event);
-        } catch (DataIntegrityViolationException storedMeanwhile) {
-            return false; // same event stored a moment ago by the backfill API
+            log.info("Approval listener: connecting to the WebSocket endpoint");
+            // Pin where the gap-fill starts *before* subscribing: pushed events move the checkpoint, so reading it
+            // afterwards would skip the blocks missed while offline.
+            Long gapFillStart = checkpoints.lastProcessedBlock().map(block -> Long.valueOf(block + 1)).orElse(properties.startBlock());
+            WebSocketService service = new WebSocketService(properties.wsUrl(), true);
+            service.connect();
+
+            Disposable newSubscription = subscribe(service, watching);
+            if (newSubscription.isDisposed()) {
+                // a rejected subscription already ran onError -> handleDisconnect() (which scheduled the reconnect)
+                closeQuietly(service);
+                return;
+            }
+            this.subscription = newSubscription;
+            this.wsService = service;
+            reconnectAttempts.set(0);
+            log.info("Approval listener: subscribed to {} contract(s)", watching.size());
+
+            if (gapFillStart != null) {
+                try {
+                    catchUp.catchUpFrom(watching, gapFillStart, true);
+                } catch (Exception e) {
+                    log.error("Approval listener: gap-fill after connecting failed; the subscription continues", e);
+                }
+            }
+        } catch (Exception e) {
+            log.error("Approval listener: cannot connect to the WebSocket endpoint: {}", e.getMessage());
+            scheduleReconnect();
         }
-        log.info("Approval stored: token={} owner={} spender={} amount={} block={} tx={}", event.getContractAddress(),
-                event.getOwnerAddress(), event.getSpenderAddress(), event.getAmount(), event.getBlockNumber(),
-                event.getTransactionHash());
-        return true;
+    }
+
+    private Disposable subscribe(WebSocketService service, List<String> addresses) {
+        Map<String, Object> filter = new LinkedHashMap<>();
+        filter.put("address", addresses);
+        filter.put("topics", List.of(ApprovalCatchUp.APPROVAL_TOPIC));
+        Request<Object, EthSubscribe> request = new Request<>("eth_subscribe", Arrays.<Object>asList("logs", filter),
+                service, EthSubscribe.class);
+        return service.subscribe(request, "eth_unsubscribe", LogNotification.class).subscribe(
+                this::handleNotification,
+                error -> {
+                    log.error("Approval listener: subscription error, reconnecting", error);
+                    handleDisconnect();
+                },
+                () -> {
+                    log.warn("Approval listener: subscription ended, reconnecting");
+                    handleDisconnect();
+                });
+    }
+
+    /** A pushed log: stored, then the checkpoint moves up to the block before it (the block itself may be incomplete). */
+    void handleNotification(LogNotification notification) {
+        Log pushed = toCoreLog(notification.getParams().getResult());
+        try {
+            if (pushed.getTopics().isEmpty() || !ApprovalCatchUp.APPROVAL_TOPIC.equalsIgnoreCase(pushed.getTopics().get(0))) {
+                return;
+            }
+            store.store(pushed);
+            if (pushed.getBlockNumber() != null && pushed.getBlockNumber().signum() > 0) {
+                checkpoints.advance(pushed.getBlockNumber().longValueExact() - 1);
+            }
+        } catch (Exception e) {
+            log.error("Approval listener: failed to process the pushed log {}", pushed, e);
+        }
+    }
+
+    /** The push type has no "removed" flag and carries raw hex strings; the core Log parses them like an RPC answer. */
+    private static Log toCoreLog(org.web3j.protocol.websocket.events.Log pushed) {
+        return new Log(false, pushed.getLogIndex(), pushed.getTransactionIndex(), pushed.getTransactionHash(),
+                pushed.getBlockHash(), pushed.getBlockNumber(), pushed.getAddress(), pushed.getData(), null, pushed.getTopics());
+    }
+
+    private synchronized void handleDisconnect() {
+        if (shuttingDown) {
+            return;
+        }
+        closeConnection();
+        scheduleReconnect();
+    }
+
+    private void scheduleReconnect() {
+        if (shuttingDown) {
+            return;
+        }
+        int attempt = reconnectAttempts.incrementAndGet();
+        long delay = reconnectDelayMs(attempt);
+        log.info("Approval listener: reconnecting in {} ms (attempt {})", delay, attempt);
+        reconnectPending = true;
+        scheduler.schedule(this::connect, delay, TimeUnit.MILLISECONDS);
+    }
+
+    /** initial delay x multiplier^(attempt - 1), at most the maximum delay. */
+    long reconnectDelayMs(int attempt) {
+        double delay = properties.reconnectInitialDelayMs() * Math.pow(properties.reconnectMultiplier(), attempt - 1);
+        return (long) Math.min(delay, properties.reconnectMaxDelayMs());
+    }
+
+    private synchronized void closeConnection() {
+        Disposable current = subscription;
+        if (current != null && !current.isDisposed()) {
+            current.dispose();
+        }
+        subscription = null;
+        closeQuietly(wsService);
+        wsService = null;
+    }
+
+    private static void closeQuietly(WebSocketService service) {
+        if (service == null) {
+            return;
+        }
+        try {
+            service.close();
+        } catch (Exception e) {
+            log.debug("Error closing the WebSocket service", e);
+        }
     }
 
     // ================================================================== backfill
@@ -168,33 +306,13 @@ public class ApprovalListener {
     public record BackfillResult(long fromBlock, long toBlock, int found, int stored) {}
 
     /**
-     * Stores the approvals of a past block range (eth_getLogs in batches of app.approval-listener.batch-size blocks,
-     * decoded by the generated wrapper). For approvals from before the listener first started.
+     * Stores the approvals of a past block range (eth_getLogs in batches of app.approval-listener.batch-size blocks).
+     * For approvals from before the listener first started.
      */
     public BackfillResult backfill(long from, long to, List<String> addresses) {
         List<String> targets = addresses == null || addresses.isEmpty() ? watchedContracts() : addresses;
-        int found = 0;
-        int stored = 0;
-        for (long start = from; start <= to; start += properties.batchSize()) {
-            long end = Math.min(start + properties.batchSize() - 1, to);
-            EthLog logs;
-            try {
-                logs = web3j.ethGetLogs(approvalFilter(DefaultBlockParameter.valueOf(BigInteger.valueOf(start)),
-                        DefaultBlockParameter.valueOf(BigInteger.valueOf(end)), targets)).send();
-            } catch (IOException e) {
-                throw new ChainException("eth_getLogs failed: " + e.getMessage(), e);
-            }
-            if (logs.hasError()) {
-                throw new ChainException("eth_getLogs [" + start + ", " + end + "] failed: " + logs.getError().getMessage());
-            }
-            for (EthLog.LogResult<?> result : logs.getLogs()) {
-                found++;
-                if (store(MockCashToken.getApprovalEventFromLog((Log) result.get()))) {
-                    stored++;
-                }
-            }
-        }
-        return new BackfillResult(from, to, found, stored);
+        ApprovalCatchUp.Result result = catchUp.scanRange(targets, from, to);
+        return new BackfillResult(from, to, result.found(), result.stored());
     }
 
     // ================================================================== helpers
@@ -212,31 +330,25 @@ public class ApprovalListener {
         return new ArrayList<>(addresses);
     }
 
-    private static EthFilter approvalFilter(DefaultBlockParameter from, DefaultBlockParameter to, List<String> addresses) {
-        EthFilter filter = new EthFilter(from, to, addresses);
-        filter.addSingleTopic(APPROVAL_TOPIC);
-        return filter;
-    }
-
-    public record Status(boolean running, boolean subscribed, List<String> watchedContracts, BigInteger fromBlock) {}
+    /**
+     * @param strategy         websocket or polling, as actually used
+     * @param subscribed       websocket: the push subscription is up; polling: the listener is running
+     * @param lastProcessedBlock the checkpoint: every block up to this one is stored
+     */
+    public record Status(boolean running, String strategy, boolean subscribed, List<String> watchedContracts,
+                         BigInteger fromBlock, Long lastProcessedBlock) {}
 
     public Status status() {
         Disposable current = subscription;
-        return new Status(running, current != null && !current.isDisposed(), watching, fromBlock);
-    }
-
-    private void stopSubscription() {
-        Disposable current = subscription;
-        if (current != null && !current.isDisposed()) {
-            current.dispose();
-        }
-        subscription = null;
-        watching = List.of();
+        boolean websocket = properties.useWebSocket();
+        return new Status(running, websocket ? "websocket" : "polling", websocket ? current != null && !current.isDisposed() : running,
+                watching, fromBlock == null ? null : BigInteger.valueOf(fromBlock), checkpoints.lastProcessedBlock().orElse(null));
     }
 
     @PreDestroy
     public void stop() {
+        shuttingDown = true;
         scheduler.shutdownNow();
-        stopSubscription();
+        closeConnection();
     }
 }

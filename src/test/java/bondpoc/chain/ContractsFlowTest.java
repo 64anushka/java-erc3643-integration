@@ -36,7 +36,8 @@ class ContractsFlowTest {
     private static final String TRANSFER_ID = "0x" + "ab".repeat(32);
 
     private static final BigInteger GWEI = BigInteger.TEN.pow(9);
-    private static final BigInteger PRIORITY_FEE = new BigInteger("1500000000"); // the configured 1.5 gwei
+    private static final BigInteger PRIORITY_FEE = new BigInteger("1500000000"); // the configured 1.5 gwei (static gas)
+    private static final BigInteger NODE_TIP = GWEI;                              // FakeEthNode's eth_maxPriorityFeePerGas
     private static final BigInteger BASE_FEE = GWEI.multiply(BigInteger.TWO);    // FakeEthNode's base fee
 
     private FakeEthNode node;
@@ -50,7 +51,7 @@ class ContractsFlowTest {
     void setUp() throws Exception {
         node = new FakeEthNode();
         signer = new PrivateKeyTxSigner(Numeric.toHexStringWithPrefixZeroPadded(Keys.createEcKeyPair().getPrivateKey(), 64));
-        contracts = contracts(gas("auto", 2, 25));
+        contracts = contracts(gas("auto", 25));
     }
 
     @AfterEach
@@ -60,8 +61,8 @@ class ContractsFlowTest {
     }
 
     /** app.chain.gas as in application.yml, with a priority fee of 1.5 gwei. */
-    private static AppProperties.Gas gas(String strategy, int baseFeeMultiplier, int gasLimitBufferPercent) {
-        return new AppProperties.Gas(strategy, List.of(1337L, 31337L), new BigDecimal("1.5"), baseFeeMultiplier,
+    private static AppProperties.Gas gas(String strategy, int gasLimitBufferPercent) {
+        return new AppProperties.Gas(strategy, List.of(1337L, 31337L), new BigDecimal("1.5"),
                 gasLimitBufferPercent, 15_000_000, new BigDecimal("20"));
     }
 
@@ -73,7 +74,7 @@ class ContractsFlowTest {
         HttpService http = new HttpService(node.url());
         web3j = Web3j.build(http);
         chain = new ChainClient(new AppProperties(new AppProperties.Chain(node.url(), 10, null, gas), null, null, null, null), web3j, http);
-        gasProvider = new ChainAwareGasProvider(chain, gas);
+        gasProvider = new ChainAwareGasProvider(chain, web3j, gas);
         return new Contracts(web3j, new SignerTransactionManager(chain, web3j, () -> signer, gasProvider), gasProvider, chain);
     }
 
@@ -94,19 +95,18 @@ class ContractsFlowTest {
         SignedRawTransaction tx = node.sent.get(0);
         assertThat(node.estimateGasCalls).isEqualTo(1);
         assertThat(tx.getGasLimit()).as("estimate + 25%").isEqualTo(BigInteger.valueOf(FakeEthNode.GAS_ESTIMATE * 125 / 100));
-        assertThat(fees(tx).getMaxPriorityFeePerGas()).as("configured priority fee").isEqualTo(PRIORITY_FEE);
-        assertThat(fees(tx).getMaxFeePerGas()).as("2 x base fee + priority fee").isEqualTo(BASE_FEE.multiply(BigInteger.TWO).add(PRIORITY_FEE));
+        assertThat(fees(tx).getMaxPriorityFeePerGas()).as("the node's priority fee").isEqualTo(NODE_TIP);
+        assertThat(fees(tx).getMaxFeePerGas()).as("2 x base fee + node tip").isEqualTo(BASE_FEE.multiply(BigInteger.TWO).add(NODE_TIP));
     }
 
     @Test
-    void theDynamicMultiplierAndGasLimitBufferAreConfigurable() {
-        contracts = contracts(gas("dynamic", 3, 10));
+    void theDynamicGasLimitBufferIsConfigurable() {
+        contracts = contracts(gas("dynamic", 10));
 
         deployCashToken();
 
         SignedRawTransaction tx = node.sent.get(0);
         assertThat(tx.getGasLimit()).as("estimate + 10%").isEqualTo(BigInteger.valueOf(FakeEthNode.GAS_ESTIMATE * 110 / 100));
-        assertThat(fees(tx).getMaxFeePerGas()).as("3 x base fee + priority fee").isEqualTo(BASE_FEE.multiply(BigInteger.valueOf(3)).add(PRIORITY_FEE));
     }
 
     @Test
@@ -131,14 +131,14 @@ class ContractsFlowTest {
                 gasProvider.forTransaction(INVESTOR, DVD, "0x095ea7b3"));
 
         assertThat(Numeric.toBigInt(unsigned.gas())).isEqualTo(BigInteger.valueOf(FakeEthNode.GAS_ESTIMATE * 125 / 100));
-        assertThat(Numeric.toBigInt(unsigned.maxPriorityFeePerGas())).isEqualTo(PRIORITY_FEE);
-        assertThat(Numeric.toBigInt(unsigned.maxFeePerGas())).isEqualTo(BASE_FEE.multiply(BigInteger.TWO).add(PRIORITY_FEE));
+        assertThat(Numeric.toBigInt(unsigned.maxPriorityFeePerGas())).isEqualTo(NODE_TIP);
+        assertThat(Numeric.toBigInt(unsigned.maxFeePerGas())).isEqualTo(BASE_FEE.multiply(BigInteger.TWO).add(NODE_TIP));
         assertThat(node.sent).as("built, not sent").isEmpty();
     }
 
     @Test
     void theStrategyCanBeForced() {
-        contracts = contracts(gas("static", 2, 25)); // static although the node reports a public chain
+        contracts = contracts(gas("static", 25)); // static although the node reports a public chain
 
         deployCashToken();
 

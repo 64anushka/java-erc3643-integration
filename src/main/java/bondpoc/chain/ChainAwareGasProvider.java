@@ -5,7 +5,10 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.web3j.protocol.Web3j;
+import org.web3j.protocol.core.methods.request.Transaction;
 import org.web3j.tx.gas.ContractEIP1559GasProvider;
+import org.web3j.tx.gas.DynamicEIP1559GasProvider;
 import org.web3j.tx.gas.StaticEIP1559GasProvider;
 import org.web3j.utils.Convert;
 
@@ -18,20 +21,25 @@ import org.web3j.utils.Convert;
  * <ul>
  *   <li>a local test chain (app.chain.gas.local-chain-ids, by default 1337 Besu / Ganache dev and 31337 Hardhat /
  *       Anvil) -> web3j's {@link StaticEIP1559GasProvider}: fixed gas limit and max fee, no estimate needed;</li>
- *   <li>any other (public) chain -> {@link DynamicGasProvider}: max fee follows the base fee, gas limit estimated
- *       per transaction.</li>
+ *   <li>any other (public) chain -> web3j's {@link DynamicEIP1559GasProvider} (web3j 4.13+): max fee = 2 x base fee +
+ *       the node's eth_maxPriorityFeePerGas; the gas limit is not taken from it but estimated per transaction here
+ *       (with ChainClient's lagging-node handling) plus app.chain.gas.gas-limit-buffer-percent.</li>
  * </ul>
- * app.chain.gas.strategy = static / dynamic overrides the choice. Both use the configured priority fee.
+ * app.chain.gas.strategy = static / dynamic overrides the choice. Only the static provider uses the configured
+ * priority fee.
  */
 public class ChainAwareGasProvider implements ContractEIP1559GasProvider {
     private static final Logger log = LoggerFactory.getLogger(ChainAwareGasProvider.class);
 
     private final ChainClient chainClient;
+    private final Web3j web3j;
     private final AppProperties.Gas settings;
     private volatile ContractEIP1559GasProvider delegate;
+    private volatile boolean staticGas;
 
-    public ChainAwareGasProvider(ChainClient chainClient, AppProperties.Gas settings) {
+    public ChainAwareGasProvider(ChainClient chainClient, Web3j web3j, AppProperties.Gas settings) {
         this.chainClient = chainClient;
+        this.web3j = web3j;
         this.settings = settings;
     }
 
@@ -51,7 +59,7 @@ public class ChainAwareGasProvider implements ContractEIP1559GasProvider {
      * </ul>
      */
     public GasSettings forTransaction(String from, String to, String data, GasSettings requested) {
-        BigInteger gasLimit = GasSettings.isSet(requested.gasLimit()) ? requested.gasLimit() : provider().getGasLimit(null);
+        BigInteger gasLimit = GasSettings.isSet(requested.gasLimit()) ? requested.gasLimit() : fixedGasLimit();
         if (!GasSettings.isSet(gasLimit)) {
             BigInteger estimate = chainClient.estimateGas(from, to, data);
             gasLimit = estimate.multiply(BigInteger.valueOf(100L + settings.gasLimitBufferPercent())).divide(BigInteger.valueOf(100));
@@ -62,16 +70,16 @@ public class ChainAwareGasProvider implements ContractEIP1559GasProvider {
         }
 
         BigInteger tip = GasSettings.isSet(requested.maxPriorityFeePerGas())
-                ? requested.maxPriorityFeePerGas() : provider().getMaxPriorityFeePerGas(null);
+                ? requested.maxPriorityFeePerGas() : provider().getMaxPriorityFeePerGas();
         BigInteger maxFee = GasSettings.isSet(requested.maxFeePerGas())
-                ? requested.maxFeePerGas() : provider().getMaxFeePerGas(null);
+                ? requested.maxFeePerGas() : provider().getMaxFeePerGas();
         return new GasSettings(gasLimit, tip, maxFee.max(tip));
     }
 
     /** The fees transactions are sent with right now, plus the current base fee (for cost estimates). */
     public FeeQuote feeQuote() {
-        BigInteger tip = getMaxPriorityFeePerGas(null);
-        return new FeeQuote(chainClient.latestBlock().baseFeePerGas(), tip, getMaxFeePerGas(null).max(tip));
+        BigInteger tip = getMaxPriorityFeePerGas();
+        return new FeeQuote(chainClient.latestBlock().baseFeePerGas(), tip, getMaxFeePerGas().max(tip));
     }
 
     // ================================================================== which provider
@@ -90,6 +98,12 @@ public class ChainAwareGasProvider implements ContractEIP1559GasProvider {
         return resolved;
     }
 
+    /** The static gas limit, or null on a dynamic chain (the transaction is estimated). */
+    private BigInteger fixedGasLimit() {
+        ContractEIP1559GasProvider resolved = provider();
+        return staticGas ? resolved.getGasLimit() : null;
+    }
+
     private ContractEIP1559GasProvider choose(long chainId) {
         String strategy = settings.strategy() == null ? "auto" : settings.strategy().trim().toLowerCase();
         boolean useStatic = switch (strategy) {
@@ -98,16 +112,16 @@ public class ChainAwareGasProvider implements ContractEIP1559GasProvider {
             case "auto" -> settings.localChainIds() != null && settings.localChainIds().contains(chainId);
             default -> throw new IllegalStateException("app.chain.gas.strategy must be auto, static or dynamic, got: " + strategy);
         };
-        BigInteger tip = gwei(settings.priorityFeeGwei());
+        staticGas = useStatic;
         if (useStatic) {
             log.info("Chain {}: static gas (limit {}, max fee {} gwei, priority fee {} gwei)", chainId,
                     settings.staticGasLimit(), settings.staticMaxFeeGwei(), settings.priorityFeeGwei());
-            return new StaticEIP1559GasProvider(chainId, gwei(settings.staticMaxFeeGwei()), tip,
+            return new StaticEIP1559GasProvider(chainId, gwei(settings.staticMaxFeeGwei()), gwei(settings.priorityFeeGwei()),
                     BigInteger.valueOf(settings.staticGasLimit()));
         }
-        log.info("Chain {}: dynamic gas (limit = estimate + {}%, max fee = base fee x {} + priority fee {} gwei)", chainId,
-                settings.gasLimitBufferPercent(), settings.baseFeeMultiplier(), settings.priorityFeeGwei());
-        return new DynamicGasProvider(chainClient, tip, settings.baseFeeMultiplier());
+        log.info("Chain {}: dynamic gas (limit = estimate + {}%, max fee = 2 x base fee + the node's priority fee)", chainId,
+                settings.gasLimitBufferPercent());
+        return new DynamicEIP1559GasProvider(web3j, chainId);
     }
 
     private static BigInteger gwei(BigDecimal value) {
@@ -117,44 +131,34 @@ public class ChainAwareGasProvider implements ContractEIP1559GasProvider {
     // ================================================================== ContractEIP1559GasProvider (for the wrappers)
 
     @Override
-    public boolean isEIP1559Enabled() {
-        return true;
-    }
-
-    @Override
     public long getChainId() {
         return provider().getChainId();
     }
 
     @Override
-    public BigInteger getMaxFeePerGas(String contractFunc) {
-        return provider().getMaxFeePerGas(contractFunc);
+    public BigInteger getMaxFeePerGas() {
+        return provider().getMaxFeePerGas();
     }
 
     @Override
-    public BigInteger getMaxPriorityFeePerGas(String contractFunc) {
-        return provider().getMaxPriorityFeePerGas(contractFunc);
+    public BigInteger getMaxPriorityFeePerGas() {
+        return provider().getMaxPriorityFeePerGas();
     }
 
+    /** Null on a dynamic chain: {@link #forTransaction} then estimates the transaction. */
     @Override
-    public BigInteger getGasLimit(String contractFunc) {
-        return provider().getGasLimit(contractFunc);
+    public BigInteger getGasLimit(Transaction transaction) {
+        return fixedGasLimit();
     }
 
+    /** Null on a dynamic chain: {@link #forTransaction} then estimates the transaction. */
     @Override
-    public BigInteger getGasPrice(String contractFunc) {
-        return provider().getGasPrice(contractFunc);
-    }
-
-    @Override
-    @Deprecated
-    public BigInteger getGasPrice() {
-        return getGasPrice(null);
-    }
-
-    @Override
-    @Deprecated
     public BigInteger getGasLimit() {
-        return getGasLimit(null);
+        return fixedGasLimit();
+    }
+
+    @Override
+    public BigInteger getGasPrice() {
+        return getMaxFeePerGas();
     }
 }

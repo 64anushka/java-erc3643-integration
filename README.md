@@ -31,13 +31,14 @@ Copy `.env.example` to `.env` in this folder (it is git-ignored) and fill it in:
 | `RPC_PROXY_HOST`, `RPC_PROXY_PORT` | optional HTTP proxy for the RPC connection (e.g. a corporate network); empty host = direct |
 | `RPC_PROXY_USERNAME`, `RPC_PROXY_PASSWORD` | optional proxy credentials (sent when the proxy asks for them) |
 | `GAS_STRATEGY` | `auto` (default), `static` or `dynamic` - see "Gas" below |
-| `GAS_PRIORITY_FEE_GWEI` | priority fee (tip) per gas, default `1.5` |
-| `GAS_BASE_FEE_MULTIPLIER`, `GAS_LIMIT_BUFFER_PERCENT` | dynamic gas: max fee = base fee x multiplier + tip (default `2`); gas limit = estimate + buffer (default `25`) |
+| `GAS_PRIORITY_FEE_GWEI` | static gas only: priority fee (tip) per gas, default `1.5` (dynamic gas uses the node's `eth_maxPriorityFeePerGas`) |
+| `GAS_LIMIT_BUFFER_PERCENT` | dynamic gas: gas limit = estimate + buffer (default `25`) |
 | `STATIC_GAS_LIMIT`, `STATIC_MAX_FEE_GWEI` | static gas: gas limit and max fee of every transaction (defaults 15,000,000 / 20) |
 | `APPROVAL_LISTENER_ENABLED` | `true` (default): the approval event listener starts with the app (needs `EVM_RPC_URL`) - see "Approval event listener" |
-| `APPROVAL_LISTENER_POLL_INTERVAL_MS` | how often the event filter is polled and the watched contracts re-checked (default `12000`) |
+| `APPROVAL_LISTENER_STRATEGY`, `EVM_WS_URL` | `polling` (default) or `websocket` (push subscription; needs the node's WebSocket URL) |
+| `APPROVAL_LISTENER_POLL_INTERVAL_MS` | polling: how often `eth_getLogs` runs; always: how often the watched contracts are re-checked (default `12000`) |
 | `APPROVAL_LISTENER_START_BLOCK` | first run only: block to start from (empty = current block; older ones via `POST /api/approvals/backfill`) |
-| `APPROVAL_LISTENER_BATCH_SIZE`, `APPROVAL_LISTENER_EXTRA_CONTRACTS` | backfill blocks per `eth_getLogs` call (default `99`); extra ERC-20 contracts to watch (comma-separated) |
+| `APPROVAL_LISTENER_BATCH_SIZE`, `APPROVAL_LISTENER_EXTRA_CONTRACTS` | blocks per `eth_getLogs` call of the catch-up and backfill (default `99`); extra ERC-20 contracts to watch (comma-separated) |
 | `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | optional: Postgres for the stored events; leave unset for the embedded H2 file database in `./data` |
 
 Never commit `.env` or share it in chat: it holds the admin key.
@@ -211,23 +212,28 @@ every deployed deal** and stores them in a database. So an investor's cash appro
 even when the investor sent it from its own wallet, and B&D's bond approval (mint API) too. A newly deployed deal is
 watched without a restart. `APPROVAL_LISTENER_EXTRA_CONTRACTS` adds more ERC-20 contracts.
 
-How it listens (`bondpoc.events.ApprovalListener`, one class of about 200 lines): the generated wrapper does the web3j
-work. `MockCashToken.approvalEventFlowable(filter)` installs one `eth_newFilter` for all watched contracts, replays
-the logs since the start block, polls for new ones every `APPROVAL_LISTENER_POLL_INTERVAL_MS` (default 12 s),
-re-installs a filter the node dropped, and decodes every log into a typed `ApprovalEventResponse` (owner, spender,
-value). The listener only picks what to watch and where to start, and stores the events. There is no WebSocket mode:
-public nodes drop WebSocket subscriptions silently, and web3j's polling filter recovers from that by itself.
+How it listens (`bondpoc.events.ApprovalListener`), chosen with `APPROVAL_LISTENER_STRATEGY`:
+- `polling` (default): every `APPROVAL_LISTENER_POLL_INTERVAL_MS` (default 12 s) `eth_getLogs` is read from the block
+  after the last processed block up to the chain head, in batches of `APPROVAL_LISTENER_BATCH_SIZE` blocks.
+- `websocket` (needs `EVM_WS_URL`): an `eth_subscribe("logs")` push subscription for the watched contracts. If the
+  connection drops it reconnects with exponential backoff (1 s, 2 s, 4 s ... at most 60 s), and after every successful
+  (re)connect an RPC catch-up fills the gap since the last processed block. Without `EVM_WS_URL` it polls instead.
 
-Every poll interval it checks the watched contracts again: if a new deal was deployed, or the stream ended with an
-error, it subscribes again from the block of the newest stored event (re-reading a block is harmless). Events seen
-more than once are stored once (unique transaction hash + log index). A log removed by a chain reorganisation is
-marked `removed` and hidden from `GET /api/approvals` unless `includeRemoved=true`.
+Both share one block checkpoint (table `sync_checkpoint`), so a restart continues where it stopped, and one store: an
+event received more than once (push + gap-fill, overlapping batches) is stored once (unique transaction hash + log
+index). RPC calls are retried with backoff (5 attempts, 0.5 s doubling to 10 s). `eth_getLogs` and the decoding of the
+logs into typed events use the generated `MockCashToken` wrapper.
 
-On the very first run (nothing stored yet) the listener starts at `APPROVAL_LISTENER_START_BLOCK`, or at the current
+Every poll interval the listener also checks the watched contracts: if a new deal was deployed, its contracts are
+scanned from `new-contract-lookback-blocks` (default 1000) before the last processed block (re-reading a block is
+harmless; not from the newest stored event, which can be older than what public nodes still serve) and a WebSocket
+subscription is renewed. A log marked removed by the node (chain reorganisation) is stored as `removed` and hidden from
+`GET /api/approvals` unless `includeRemoved=true`; note that `eth_getLogs` polling and WebSocket pushes do not report
+removed logs, so a reorganisation of the newest blocks is not noticed in those modes.
+
+On the very first run (nothing processed yet) the listener starts at `APPROVAL_LISTENER_START_BLOCK`, or at the current
 block if that is not set; older approvals can be loaded with `POST /api/approvals/backfill`
-`{"fromBlock": ..., "toBlock": ...}` (at most 100,000 blocks per call, `eth_getLogs` in batches of
-`APPROVAL_LISTENER_BATCH_SIZE` blocks, decoded by the same generated wrapper). After a restart it continues from the
-newest stored event.
+`{"fromBlock": ..., "toBlock": ...}` (at most 100,000 blocks per call, same batches; it does not move the checkpoint).
 
 ```
 GET /api/approvals?owner=0xInvestor...&spender=0xDvdManager...&page=0&size=20
@@ -254,13 +260,13 @@ service/   What happens, step by step:
              PlatformStore / StateStore   the two JSON files (platform per chain / deals)
              JobService / StepRecorder    runs a deployment in the background and records its steps
 model/     Plain data: PlatformContracts (platform addresses; null = still to deploy), Amounts (token / ETH amounts)
-events/    The approval event listener: ApprovalListener (web3j event flowable -> database, backfill), ApprovalEvent entity + repository
+events/    The approval event listener: ApprovalListener (WebSocket push or polling, reconnect, checkpoint), ApprovalCatchUp (batched eth_getLogs), RpcLogFetcher (retries), ApprovalStore, ApprovalEvent entity + repository
 config/    Web3Config: the web3j beans (HttpService with optional proxy, Web3j, admin TransactionManager, gas provider)
 chain/     Everything blockchain-specific:
              contracts/         typed web3j contract wrappers (see "Contract wrappers" below)
              Contracts          loads the wrappers for services; turns each call into a TxResult / named error
              SignerTransactionManager  the web3j TransactionManager behind every wrapper: signs via KMS or private key
-             ChainAwareGasProvider / DynamicGasProvider   static gas on local chains, dynamic gas on public chains
+             ChainAwareGasProvider                        static gas on local chains, dynamic gas on public chains
              ChainClient        JSON-RPC: nonce, gas, send, wait for receipt, retry, consistent reads
              GasEstimator       gas of a deployment before anything is sent (Step 0)
              ArtifactStore / *Signer   bundled bytecode (gas estimates, TREXFactory/TREXGateway), KMS or private-key signing
@@ -301,7 +307,7 @@ id when it is first needed:
 | Chain | Provider | Gas limit | Priority fee (tip) | Max fee |
 |---|---|---|---|---|
 | local test chain: `app.chain.gas.local-chain-ids` (default 1337 Besu / Ganache, 31337 Hardhat / Anvil) | web3j `StaticEIP1559GasProvider` | `STATIC_GAS_LIMIT` | `GAS_PRIORITY_FEE_GWEI` | `STATIC_MAX_FEE_GWEI` |
-| any other (public) chain | `DynamicGasProvider` | `eth_estimateGas` + `GAS_LIMIT_BUFFER_PERCENT` | `GAS_PRIORITY_FEE_GWEI` | base fee x `GAS_BASE_FEE_MULTIPLIER` + tip |
+| any other (public) chain | web3j `DynamicEIP1559GasProvider` (web3j 4.13+) | `eth_estimateGas` + `GAS_LIMIT_BUFFER_PERCENT` | node's `eth_maxPriorityFeePerGas` | 2 x base fee + tip |
 
 `GAS_STRATEGY=static` or `dynamic` forces one of them. In both cases the gas limit is capped at the block gas limit
 and the max fee is never below the tip. With static gas nothing is estimated, so a transaction that would revert is
@@ -337,6 +343,7 @@ shows up as a compile error in the service that calls it instead of a failed tra
 - `Web3ConfigTest`: RPC requests go through the configured HTTP proxy, with and without credentials.
 - `BondServiceTest`, `SettlementServiceTest`: service logic with mocked wrappers (Mockito).
 - `CashTokenTest`: amounts converted with the cash token's own decimals (0, 6, 18).
-- `ApprovalListenerTest`: the approval listener against the fake node (eth_newFilter / eth_getFilterChanges /
-  eth_getLogs), storing into an in-memory H2 built by the Flyway migrations: replay from the start block, new events,
-  a filter the node dropped, a new deal, first run + backfill, reorg, API filters.
+- `ApprovalListenerTest`: the approval listener against the fake node (eth_blockNumber / eth_getLogs), storing into an
+  in-memory H2 built by the Flyway migrations: catch-up from the start block, new events, restart from the checkpoint,
+  a new deal, first run + backfill, reorg, API filters, pushed WebSocket logs (notification handling, reconnect backoff;
+  the socket itself is not tested), RPC retries.

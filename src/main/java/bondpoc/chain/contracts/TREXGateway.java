@@ -83,12 +83,12 @@ public class TREXGateway extends Contract {
         String data = encodeDeployTREXSuite(tokenDetails, claimDetails);
         return new RemoteCall<>(() -> {
             // same gas handling as the generated wrappers (Contract.executeTransaction): EIP-1559 when the provider is
-            TransactionReceipt receipt = gasProvider instanceof ContractEIP1559GasProvider eip1559 && eip1559.isEIP1559Enabled()
+            TransactionReceipt receipt = gasProvider instanceof ContractEIP1559GasProvider eip1559
                     ? sendEIP1559(eip1559.getChainId(), getContractAddress(), data, BigInteger.ZERO,
-                            eip1559.getGasLimit(FUNC_DEPLOYTREXSUITE), eip1559.getMaxPriorityFeePerGas(FUNC_DEPLOYTREXSUITE),
-                            eip1559.getMaxFeePerGas(FUNC_DEPLOYTREXSUITE))
+                            eip1559.getGasLimit(), eip1559.getMaxPriorityFeePerGas(),
+                            eip1559.getMaxFeePerGas())
                     : send(getContractAddress(), data, BigInteger.ZERO,
-                            gasProvider.getGasPrice(FUNC_DEPLOYTREXSUITE), gasProvider.getGasLimit(FUNC_DEPLOYTREXSUITE));
+                            gasProvider.getGasPrice(), gasProvider.getGasLimit());
             if (!receipt.isStatusOK()) {
                 throw new TransactionException("Transaction " + receipt.getTransactionHash()
                         + " has failed with status: " + receipt.getStatus(), receipt);

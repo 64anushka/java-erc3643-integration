@@ -30,13 +30,12 @@ public record AppProperties(
      *
      * @param strategy              auto (by chain id), static or dynamic
      * @param localChainIds         chain ids treated as a local test chain (static gas) when strategy = auto
-     * @param priorityFeeGwei       priority fee (tip) per gas, static and dynamic
-     * @param baseFeeMultiplier     dynamic: max fee = base fee x this + tip (2 = the tx survives the base fee doubling)
+     * @param priorityFeeGwei       static: priority fee (tip) per gas (dynamic: web3j uses the node's eth_maxPriorityFeePerGas)
      * @param gasLimitBufferPercent dynamic: gas limit = eth_estimateGas + this many percent
      * @param staticGasLimit        static: gas limit of every transaction
      * @param staticMaxFeeGwei      static: max fee per gas
      */
-    public record Gas(String strategy, List<Long> localChainIds, BigDecimal priorityFeeGwei, int baseFeeMultiplier,
+    public record Gas(String strategy, List<Long> localChainIds, BigDecimal priorityFeeGwei,
                       int gasLimitBufferPercent, long staticGasLimit, BigDecimal staticMaxFeeGwei) {}
 
     public record Signer(String type, String kmsKeyId, String awsRegion, String adminPrivateKey) {}

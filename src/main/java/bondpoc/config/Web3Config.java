@@ -15,7 +15,6 @@ import org.springframework.context.annotation.Configuration;
 import org.web3j.protocol.Web3j;
 import org.web3j.protocol.http.HttpService;
 import org.web3j.tx.TransactionManager;
-import org.web3j.utils.Async;
 
 /**
  * The web3j objects every contract wrapper needs ({@code Token.load(address, web3j, transactionManager, gasProvider)}),
@@ -61,10 +60,9 @@ public class Web3Config {
         return client.build();
     }
 
-    /** Event filters (e.g. the approval listener's) are polled every app.approval-listener.poll-interval-ms. */
     @Bean(destroyMethod = "shutdown")
-    public Web3j web3j(HttpService httpService, ApprovalListenerProperties listener) {
-        return Web3j.build(httpService, listener.pollIntervalMs(), Async.defaultExecutorService());
+    public Web3j web3j(HttpService httpService) {
+        return Web3j.build(httpService);
     }
 
     /**
@@ -82,7 +80,7 @@ public class Web3Config {
      * dynamic gas on a public chain; chosen from the chain id on first use. See {@link ChainAwareGasProvider}.
      */
     @Bean
-    public ChainAwareGasProvider gasProvider(ChainClient chainClient, AppProperties props) {
-        return new ChainAwareGasProvider(chainClient, props.chain().gas());
+    public ChainAwareGasProvider gasProvider(ChainClient chainClient, Web3j web3j, AppProperties props) {
+        return new ChainAwareGasProvider(chainClient, web3j, props.chain().gas());
     }
 }
