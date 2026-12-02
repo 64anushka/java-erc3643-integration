@@ -92,7 +92,7 @@ class ContractsFlowTest {
     void aPublicChainGetsDynamicGas() {
         deployCashToken(); // the fake node reports a public chain id
 
-        SignedRawTransaction tx = node.sent.get(0);
+        SignedRawTransaction tx = node.sent.getFirst();
         assertThat(node.estimateGasCalls).isEqualTo(1);
         assertThat(tx.getGasLimit()).as("estimate + 25%").isEqualTo(BigInteger.valueOf(FakeEthNode.GAS_ESTIMATE * 125 / 100));
         assertThat(fees(tx).getMaxPriorityFeePerGas()).as("the node's priority fee").isEqualTo(NODE_TIP);
@@ -105,7 +105,7 @@ class ContractsFlowTest {
 
         deployCashToken();
 
-        SignedRawTransaction tx = node.sent.get(0);
+        SignedRawTransaction tx = node.sent.getFirst();
         assertThat(tx.getGasLimit()).as("estimate + 10%").isEqualTo(BigInteger.valueOf(FakeEthNode.GAS_ESTIMATE * 110 / 100));
     }
 
@@ -143,7 +143,7 @@ class ContractsFlowTest {
         deployCashToken();
 
         assertThat(node.estimateGasCalls).isZero();
-        assertThat(node.sent.get(0).getGasLimit()).isEqualTo(BigInteger.valueOf(15_000_000));
+        assertThat(node.sent.getFirst().getGasLimit()).isEqualTo(BigInteger.valueOf(15_000_000));
     }
 
     @Test
@@ -155,8 +155,8 @@ class ContractsFlowTest {
         contracts.send("gateway.deployTREXSuite", contracts.load(TREXGateway::load, DVD)
                 .deployTREXSuite(tokenDetails, TREXGateway.ClaimDetails.none()));
 
-        assertThat(node.sent.get(0).getGasLimit()).isEqualTo(BigInteger.valueOf(15_000_000));
-        assertThat(fees(node.sent.get(0)).getMaxFeePerGas()).isEqualTo(GWEI.multiply(BigInteger.valueOf(20)));
+        assertThat(node.sent.getFirst().getGasLimit()).isEqualTo(BigInteger.valueOf(15_000_000));
+        assertThat(fees(node.sent.getFirst()).getMaxFeePerGas()).isEqualTo(GWEI.multiply(BigInteger.valueOf(20)));
     }
 
     // ------------------------------------------------------------------ transactions and reads
@@ -165,7 +165,7 @@ class ContractsFlowTest {
     void deploysWithTheSignerAndReturnsTheNewAddress() throws Exception {
         TxResult deployed = deployCashToken();
 
-        SignedRawTransaction tx = node.sent.get(0);
+        SignedRawTransaction tx = node.sent.getFirst();
         assertThat(tx.getFrom()).isEqualToIgnoringCase(signer.address());
         assertThat(tx.getNonce()).isZero();
         assertThat(tx.getData()).isEqualToIgnoringCase(Numeric.cleanHexPrefix(MockCashToken.BINARY)
@@ -228,7 +228,7 @@ class ContractsFlowTest {
 
         var events = DVDTransferManager.getDVDTransferInitiatedEvents(receipt);
         assertThat(events).hasSize(1);
-        assertThat(Numeric.toHexString(events.get(0).transferID)).isEqualTo(TRANSFER_ID);
+        assertThat(Numeric.toHexString(events.getFirst().transferID)).isEqualTo(TRANSFER_ID);
     }
 
     @Test
@@ -238,7 +238,7 @@ class ContractsFlowTest {
 
         assertThatThrownBy(() -> contracts.send("dvd.takeDVDTransfer", dvd.takeDVDTransfer(Numeric.hexStringToByteArray(TRANSFER_ID))))
                 .isInstanceOf(ChainException.class)
-                .hasMessageStartingWith("dvd.takeDVDTransfer reverted on-chain");
+                .hasMessageStartingWith("dvd.takeDVDTransfer reverted on-chain transaction");
 
         // the hand-written deployTREXSuite path (ManagedTransaction.send) after the mined revert
         var tokenDetails = new TREXGateway.TokenDetails(signer.address(), "Bond", "BND", 0, Contracts.ZERO_ADDRESS,

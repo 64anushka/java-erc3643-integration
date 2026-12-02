@@ -1,5 +1,6 @@
 package bondpoc.service;
 
+import bondpoc.api.ExceptionMessages;
 import bondpoc.chain.TxResult;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -36,7 +37,7 @@ public class StepRecorder {
             return result;
         } catch (RuntimeException e) {
             step.status = "FAILED";
-            step.error = e.getMessage();
+            step.error = ExceptionMessages.causeOrSelfMessage(e);
             throw e;
         } finally {
             step.durationMs = System.currentTimeMillis() - start;

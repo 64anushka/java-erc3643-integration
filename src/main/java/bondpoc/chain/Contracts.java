@@ -10,6 +10,7 @@ import org.web3j.protocol.core.methods.response.TransactionReceipt;
 import org.web3j.protocol.exceptions.TransactionException;
 import org.web3j.tx.Contract;
 import org.web3j.tx.TransactionManager;
+import org.web3j.tx.exceptions.ContractCallException;
 import org.web3j.tx.gas.ContractGasProvider;
 
 /**
@@ -99,7 +100,9 @@ public class Contracts {
         } catch (ChainException e) {
             throw new ChainException(label + ": " + e.getMessage(), e);
         } catch (TransactionException e) {
-            throw new ChainException(label + " reverted on-chain: " + e.getMessage(), e);
+            throw new ChainException(label + " reverted on-chain transaction: " + e.getMessage(), e);
+        } catch (ContractCallException e) {
+            throw new ChainException(label + " reverted contract-call: " + e.getMessage(), e);
         } catch (Exception e) {
             throw new ChainException(label + " failed: " + e.getMessage(), e);
         }
