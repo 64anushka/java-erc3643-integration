@@ -1,6 +1,7 @@
 package bondpoc.service;
 
 import bondpoc.api.ApiException;
+import bondpoc.api.ExceptionMessages;
 import bondpoc.dto.DeployRequest;
 import java.time.Instant;
 import java.util.List;
@@ -62,7 +63,7 @@ public class JobService {
                     job.status = "SUCCEEDED";
                 } catch (Exception e) {
                     log.error("Deployment job {} failed", job.id, e);
-                    job.error = e.getMessage();
+                    job.error = ExceptionMessages.causeOrSelfMessage(e);
                     job.status = "FAILED";
                 } finally {
                     job.finishedAt = Instant.now();

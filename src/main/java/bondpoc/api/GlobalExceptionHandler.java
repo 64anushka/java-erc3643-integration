@@ -24,8 +24,9 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ChainException.class)
     ResponseEntity<Map<String, String>> chain(ChainException e) {
-        log.warn("Chain error: {}", e.getMessage());
-        return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of("error", e.getMessage()));
+        log.error("Chain error", e);
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                .body(Map.of("error", ExceptionMessages.causeOrSelfMessage(e)));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -43,11 +44,12 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     ResponseEntity<Map<String, String>> other(Exception e) {
-        if (e instanceof ErrorResponse springError) { // e.g. unknown URL (404) or wrong HTTP method (405)
-            return ResponseEntity.status(springError.getStatusCode()).body(Map.of("error", e.getMessage()));
-        }
         log.error("Unhandled error", e);
+        if (e instanceof ErrorResponse springError) { // e.g. unknown URL (404) or wrong HTTP method (405)
+            return ResponseEntity.status(springError.getStatusCode())
+                    .body(Map.of("error", ExceptionMessages.causeOrSelfMessage(e)));
+        }
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("error", String.valueOf(e.getMessage())));
+                .body(Map.of("error", ExceptionMessages.causeOrSelfMessage(e)));
     }
 }

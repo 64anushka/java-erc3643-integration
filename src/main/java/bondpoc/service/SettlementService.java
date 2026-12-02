@@ -1,6 +1,7 @@
 package bondpoc.service;
 
 import bondpoc.api.ApiException;
+import bondpoc.api.ExceptionMessages;
 import bondpoc.chain.CashToken;
 import bondpoc.chain.CashTokens;
 import bondpoc.chain.ChainException;
@@ -84,8 +85,10 @@ public class SettlementService {
                     () -> steps.tx(contracts.send("dvd.takeDVDTransfer", dvd.takeDVDTransfer(transferIdBytes))));
         } catch (RuntimeException swapFailed) {
             cancelOffer(dvd, transferId, transferIdBytes);
+            log.error("Swap failed, offer {} cancelled: {}", transferId, swapFailed.getMessage());
+            String errorMessage = ExceptionMessages.causeOrSelfMessage(swapFailed);
             throw new ApiException(HttpStatus.BAD_GATEWAY, "The swap failed, nothing was exchanged and the offer "
-                    + transferId + " was cancelled: " + swapFailed.getMessage());
+                    + transferId + " was cancelled: " + errorMessage);
         }
 
         Map<String, Object> details = new LinkedHashMap<>();
