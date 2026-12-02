@@ -95,16 +95,21 @@ public class ApprovalCatchUp {
         return new Result(found, stored);
     }
 
+    /** One block range; the contracts are asked for in groups, because public nodes cap the addresses per request. */
     private Result scan(List<String> addresses, long from, long to) {
-        EthFilter filter = new EthFilter(DefaultBlockParameter.valueOf(BigInteger.valueOf(from)),
-                DefaultBlockParameter.valueOf(BigInteger.valueOf(to)), addresses);
-        filter.addSingleTopic(APPROVAL_TOPIC);
+        int groupSize = Math.max(properties.maxAddressesPerRequest(), 1);
         int found = 0;
         int stored = 0;
-        for (Log eventLog : fetcher.fetchLogs(filter)) {
-            found++;
-            if (store.store(eventLog)) {
-                stored++;
+        for (int i = 0; i < addresses.size(); i += groupSize) {
+            EthFilter filter = new EthFilter(DefaultBlockParameter.valueOf(BigInteger.valueOf(from)),
+                    DefaultBlockParameter.valueOf(BigInteger.valueOf(to)),
+                    addresses.subList(i, Math.min(i + groupSize, addresses.size())));
+            filter.addSingleTopic(APPROVAL_TOPIC);
+            for (Log eventLog : fetcher.fetchLogs(filter)) {
+                found++;
+                if (store.store(eventLog)) {
+                    stored++;
+                }
             }
         }
         return new Result(found, stored);

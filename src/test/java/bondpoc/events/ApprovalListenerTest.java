@@ -101,7 +101,7 @@ class ApprovalListenerTest {
         });
 
         node.setLatestBlock(205);
-        approval(BOND, 205, "0xa4"); // a new approval: found by the next poll
+        approval(CASH, 205, "0xa4"); // a new approval: found by the next poll
         waitFor(() -> repository.count() == 2);
         assertThat(repository.findByTransactionHashAndLogIndex("0xa4", 0)).isPresent();
         waitFor(() -> new SyncCheckpointService(checkpointRepository).lastProcessedBlock().orElse(0L) == 205);
@@ -133,6 +133,7 @@ class ApprovalListenerTest {
     void aNewDealIsScannedFromSomeBlocksBeforeTheCheckpointNotFromOldStoredEvents() {
         node.setLatestBlock(200);
         approval(CASH, 160, "0xc1");
+        approval(BOND, 161, "0xc0"); // the bond token is not watched
         listener = listener(150L, 99);
         listener.refresh();
         assertThat(repository.count()).isEqualTo(1);
@@ -143,7 +144,7 @@ class ApprovalListenerTest {
         listener.refresh(); // nothing changed since
 
         assertThat(repository.count()).isEqualTo(2);
-        assertThat(listener.status().watchedContracts()).containsExactly(CASH, BOND, NEW_CASH);
+        assertThat(listener.status().watchedContracts()).containsExactly(CASH, NEW_CASH);
         assertThat(listener.status().lastProcessedBlock()).isEqualTo(200L);
     }
 
@@ -194,6 +195,24 @@ class ApprovalListenerTest {
                 .list(CASH.toUpperCase().replace("0X", "0x"), INVESTOR.toUpperCase().replace("0X", "0x"), null, false, 0, 20);
 
         assertThat(cash.getContent()).extracting(ApprovalEvent::getBlockNumber).containsExactly(101L, 100L);
+    }
+
+    @Test
+    void manyContractsAreScannedInGroupsOfTheNodesAddressLimit() {
+        node.setLatestBlock(200);
+        List<String> tokens = new java.util.ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            tokens.add("0x00000000000000000000000000000000000001%02x".formatted(i));
+        }
+        approval(tokens.get(11), 160, "0xf0"); // lands in the second group
+        listener = listener(150L, 99);
+        when(stateStore.all()).thenReturn(tokens.stream().map(t -> deal(t, t + "")).toList());
+        int callsBefore = node.getLogsCalls;
+
+        listener.refresh();
+
+        assertThat(repository.count()).isEqualTo(1);
+        assertThat(node.getLogsCalls - callsBefore).as("12 contracts, limit 10 -> 2 requests").isEqualTo(2);
     }
 
     // ------------------------------------------------------------------ websocket
@@ -283,7 +302,7 @@ class ApprovalListenerTest {
     // ------------------------------------------------------------------ helpers
 
     private static ApprovalListenerProperties props(Long startBlock, int batchSize, String strategy, String wsUrl) {
-        return new ApprovalListenerProperties(true, startBlock, 100, batchSize, List.of(), strategy, wsUrl, 1000, 60_000, 2.0, 1000);
+        return new ApprovalListenerProperties(true, startBlock, 100, batchSize, List.of(), strategy, wsUrl, 1000, 60_000, 2.0, 1000, 10);
     }
 
     private ApprovalListener listener(Long startBlock, int batchSize) {

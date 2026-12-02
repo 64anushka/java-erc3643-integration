@@ -1,6 +1,7 @@
 target/
 deployment-state.json
 implementations-state.json
+cash-approvals.json
 .env
 .vscode/
 # embedded H2 database of the approval listener

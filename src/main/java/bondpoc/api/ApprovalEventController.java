@@ -26,7 +26,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/approvals")
-@Tag(name = "5. Approval events", description = "ERC-20 Approval events on the cash and bond tokens of every deal, "
+@Tag(name = "5. Approval events", description = "ERC-20 Approval events on the cash token of every deal, "
         + "stored by the approval listener (e.g. an investor's cash approval to the DVD manager)")
 public class ApprovalEventController {
     static final int MAX_PAGE_SIZE = 200;
@@ -68,7 +68,7 @@ public class ApprovalEventController {
     @PostMapping("/backfill")
     @Operation(summary = "Store the approval events of a past block range",
             description = "For approvals from before the listener first started. contracts is optional (default: every "
-                    + "deal's cash and bond token). Already stored events are not duplicated. At most "
+                    + "deal's cash token). Already stored events are not duplicated. At most "
                     + MAX_BACKFILL_BLOCKS + " blocks per call.")
     public ApprovalListener.BackfillResult backfill(@Valid @RequestBody BackfillRequest request) {
         if (request.toBlock() < request.fromBlock() || request.toBlock() - request.fromBlock() >= MAX_BACKFILL_BLOCKS) {

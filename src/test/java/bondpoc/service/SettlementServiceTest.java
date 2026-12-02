@@ -54,6 +54,7 @@ class SettlementServiceTest {
     @Mock private IdentityRegistry registry;
     @Mock private DVDTransferManager dvd;
     @Mock private CashTokens cashTokens;
+    @Mock private CashApprovalStore cashApprovals;
     @InjectMocks private SettlementService settlementService;
 
     @BeforeEach
@@ -96,6 +97,61 @@ class SettlementServiceTest {
                 .hasMessageContaining("the investor must approve first");
         verify(contracts, never()).send(any(), any());
         verify(contracts, never()).receipt(any(), any());
+    }
+
+    @Test
+    void rejectsAnApprovalThatIsLargerThanTheSettlement() {
+        BigInteger cash = PRICE.multiply(BigInteger.valueOf(BONDS));
+        returns(() -> registry.contains(INVESTOR), true);
+        returns(() -> bondToken.balanceOf(BND), BigInteger.valueOf(BONDS));
+        returns(() -> bondToken.allowance(BND, DVD), BigInteger.valueOf(BONDS));
+        returns(() -> cashToken.balanceOf(INVESTOR), cash.multiply(BigInteger.TWO));
+        returns(() -> cashToken.allowance(INVESTOR, DVD), cash.multiply(BigInteger.TWO)); // approved for 20 bonds, settling 10
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("(20 bonds)")
+                .hasMessageContaining("must match the settlement exactly")
+                .hasMessageContaining("bonds = " + BONDS);
+        verify(contracts, never()).send(any(), any());
+        verify(contracts, never()).receipt(any(), any());
+    }
+
+    @Test
+    void rejectsAnApprovalThatWasMadeForAnotherDeal() {
+        BigInteger cash = readyWithExactAllowance();
+        when(cashApprovals.find(INVESTOR)).thenReturn(java.util.Optional.of(
+                new CashApprovalStore.Approval(INVESTOR, "0x9999999999999999999999999999999999999999", cash, Instant.now())));
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("is for another deal")
+                .hasMessageContaining("tokenAddress = " + TOKEN);
+        verify(contracts, never()).send(any(), any());
+        verify(contracts, never()).receipt(any(), any());
+    }
+
+    @Test
+    void rejectsAnAllowanceThatNeverWentThroughTheCashApprovalApi() {
+        readyWithExactAllowance();
+        when(cashApprovals.find(INVESTOR)).thenReturn(java.util.Optional.empty());
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("No cash approval for Bond")
+                .hasMessageContaining("is on record");
+        verify(contracts, never()).receipt(any(), any());
+    }
+
+    /** Every check up to the cash allowance passes, and the on-chain allowance is exactly the settlement's cash. */
+    private BigInteger readyWithExactAllowance() {
+        BigInteger cash = PRICE.multiply(BigInteger.valueOf(BONDS));
+        returns(() -> registry.contains(INVESTOR), true);
+        returns(() -> bondToken.balanceOf(BND), BigInteger.valueOf(BONDS));
+        returns(() -> bondToken.allowance(BND, DVD), BigInteger.valueOf(BONDS));
+        returns(() -> cashToken.balanceOf(INVESTOR), cash);
+        returns(() -> cashToken.allowance(INVESTOR, DVD), cash);
+        return cash;
     }
 
     private void settle() {

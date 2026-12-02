@@ -35,11 +35,12 @@ app:
     # All gas decisions are made here (bondpoc.chain.ChainAwareGasProvider):
     #   auto    -> static on the local test chains below, dynamic on every other (public) chain
     #   static  -> fixed gas limit and max fee (static-* below)
-    #   dynamic -> gas limit = eth_estimateGas + buffer, max fee = 2 x base fee + the node's priority fee (web3j DynamicEIP1559GasProvider)
+    #   dynamic -> gas limit = eth_estimateGas + buffer, max fee = 2 x base fee + the node's priority fee, capped (web3j CappedDynamicEIP1559GasProvider)
     gas:
       strategy: ${GAS_STRATEGY:auto}
       local-chain-ids: 1337, 31337     # Besu / Ganache dev, Hardhat / Anvil
       priority-fee-gwei: ${GAS_PRIORITY_FEE_GWEI:1.5}   # static strategy only
+      dynamic-max-fee-gwei: ${GAS_DYNAMIC_MAX_FEE_GWEI:100}   # cap on max fee and tip: protects against gas price spikes
       gas-limit-buffer-percent: ${GAS_LIMIT_BUFFER_PERCENT:25}
       static-gas-limit: ${STATIC_GAS_LIMIT:15000000}
       static-max-fee-gwei: ${STATIC_MAX_FEE_GWEI:20}
@@ -62,7 +63,7 @@ app:
     price-per-bond: 99.9
     cash-per-wallet: 1000000
 
-  # Stores the ERC-20 Approval events of the cash and bond tokens of every deployed deal (GET /api/approvals).
+  # Stores the ERC-20 Approval events of the cash token of every deployed deal (GET /api/approvals).
   #   polling   -> eth_getLogs from the last processed block every poll-interval-ms
   #   websocket -> eth_subscribe push over ws-url, reconnect with backoff, RPC gap-fill after every (re)connect
   approval-listener:
@@ -75,6 +76,7 @@ app:
     reconnect-initial-delay-ms: 1000
     reconnect-max-delay-ms: 60000
     reconnect-multiplier: 2.0
+    max-addresses-per-request: ${APPROVAL_LISTENER_MAX_ADDRESSES:10}   # contracts per eth_getLogs call (publicnode allows 10)
     new-contract-lookback-blocks: 1000   # a new deal's contracts are scanned from this far before the last processed block
     extra-contracts: ${APPROVAL_LISTENER_EXTRA_CONTRACTS:}
 

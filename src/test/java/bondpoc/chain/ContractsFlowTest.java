@@ -62,7 +62,11 @@ class ContractsFlowTest {
 
     /** app.chain.gas as in application.yml, with a priority fee of 1.5 gwei. */
     private static AppProperties.Gas gas(String strategy, int gasLimitBufferPercent) {
-        return new AppProperties.Gas(strategy, List.of(1337L, 31337L), new BigDecimal("1.5"),
+        return gas(strategy, new BigDecimal("100"), gasLimitBufferPercent);
+    }
+
+    private static AppProperties.Gas gas(String strategy, BigDecimal dynamicMaxFeeGwei, int gasLimitBufferPercent) {
+        return new AppProperties.Gas(strategy, List.of(1337L, 31337L), new BigDecimal("1.5"), dynamicMaxFeeGwei,
                 gasLimitBufferPercent, 15_000_000, new BigDecimal("20"));
     }
 
@@ -107,6 +111,17 @@ class ContractsFlowTest {
 
         SignedRawTransaction tx = node.sent.getFirst();
         assertThat(tx.getGasLimit()).as("estimate + 10%").isEqualTo(BigInteger.valueOf(FakeEthNode.GAS_ESTIMATE * 110 / 100));
+    }
+
+    @Test
+    void theDynamicFeesAreCappedAgainstSpikes() {
+        contracts = contracts(gas("dynamic", new BigDecimal("3"), 25)); // cap 3 gwei; the node asks 2 x 2 + 1 = 5 gwei
+
+        deployCashToken();
+
+        SignedRawTransaction tx = node.sent.get(0);
+        assertThat(fees(tx).getMaxFeePerGas()).as("capped").isEqualTo(GWEI.multiply(BigInteger.valueOf(3)));
+        assertThat(fees(tx).getMaxPriorityFeePerGas()).isEqualTo(NODE_TIP);
     }
 
     @Test

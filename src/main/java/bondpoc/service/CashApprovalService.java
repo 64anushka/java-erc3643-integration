@@ -10,6 +10,7 @@ import bondpoc.chain.Contracts;
 import bondpoc.chain.TxResult;
 import bondpoc.chain.contracts.IdentityRegistry;
 import bondpoc.chain.contracts.MockCashToken;
+import bondpoc.chain.contracts.Token;
 import bondpoc.dto.CashApprovalRequest;
 import bondpoc.dto.CashApprovalResponse;
 import java.math.BigInteger;
@@ -34,14 +35,16 @@ public class CashApprovalService {
     private final ChainAwareGasProvider gasProvider;
     private final CashTokens cashTokens;
     private final StateStore stateStore;
+    private final CashApprovalStore cashApprovals;
 
     public CashApprovalService(Contracts contracts, ChainClient chainClient, ChainAwareGasProvider gasProvider,
-                               CashTokens cashTokens, StateStore stateStore) {
+                               CashTokens cashTokens, StateStore stateStore, CashApprovalStore cashApprovals) {
         this.contracts = contracts;
         this.chainClient = chainClient;
         this.gasProvider = gasProvider;
         this.cashTokens = cashTokens;
         this.stateStore = stateStore;
+        this.cashApprovals = cashApprovals;
     }
 
     public CashApprovalResponse buildApproval(CashApprovalRequest request) {
@@ -49,6 +52,9 @@ public class CashApprovalService {
         String investor = Keys.toChecksumAddress(request.investorAddress());
         CashToken cash = cashTokens.get(deal.cashToken());
         BigInteger amountRaw = approvalAmount(request, deal, cash);
+        if (request.bonds() != null) {
+            checkBondsAvailable(deal, request.bonds());
+        }
         MockCashToken cashToken = contracts.load(MockCashToken::load, deal.cashToken());
 
         if (!contracts.call(contracts.load(IdentityRegistry::load, deal.identityRegistry()).contains(investor))) {
@@ -63,6 +69,8 @@ public class CashApprovalService {
         String approveCall = cashToken.approve(deal.dvd(), amountRaw).encodeFunctionCall();
         UnsignedTransaction transaction = chainClient.buildUnsignedTransaction(investor, deal.cashToken(), approveCall,
                 "approve(" + deal.dvd() + ")", gasProvider.forTransaction(investor, deal.cashToken(), approveCall));
+        // The allowance is not tied to a deal on-chain: remember which deal this approval is for (replaces the investor's earlier one)
+        cashApprovals.record(investor, deal.token(), amountRaw);
         return new CashApprovalResponse(
                 investor,
                 deal.cashToken(),
@@ -76,6 +84,20 @@ public class CashApprovalService {
                 transaction,
                 "Sign 'transaction' with the investor wallet " + investor + ". Either let the wallet send it, or send the "
                         + "signed transaction to POST /api/transactions/broadcast. Then call POST /api/settlements.");
+    }
+
+    /**
+     * The settlement delivers the bonds from B&D's wallet, so an approval for more bonds than B&D holds (minted and not
+     * yet sold) could never be settled: refuse it here instead of letting the investor approve cash for nothing.
+     */
+    private void checkBondsAvailable(DeploymentState deal, long bonds) {
+        Token bondToken = contracts.load(Token::load, deal.token());
+        BigInteger available = contracts.call(bondToken.balanceOf(deal.adminRegistrarBnd()));
+        if (BigInteger.valueOf(bonds).compareTo(available) > 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Cannot approve cash for " + bonds + " bonds: B&D holds only "
+                    + available + " bond(s) of " + deal.tokenName() + (available.signum() == 0
+                    ? " - mint them first (POST /api/bonds/mint)" : " (minted and not yet sold)"));
+        }
     }
 
     /** Sends a transaction the investor signed and waits until it is mined. */

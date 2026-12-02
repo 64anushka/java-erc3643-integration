@@ -8,7 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.web3j.protocol.Web3j;
 import org.web3j.protocol.core.methods.request.Transaction;
 import org.web3j.tx.gas.ContractEIP1559GasProvider;
-import org.web3j.tx.gas.DynamicEIP1559GasProvider;
+import org.web3j.tx.gas.CappedDynamicEIP1559GasProvider;
 import org.web3j.tx.gas.StaticEIP1559GasProvider;
 import org.web3j.utils.Convert;
 
@@ -21,8 +21,8 @@ import org.web3j.utils.Convert;
  * <ul>
  *   <li>a local test chain (app.chain.gas.local-chain-ids, by default 1337 Besu / Ganache dev and 31337 Hardhat /
  *       Anvil) -> web3j's {@link StaticEIP1559GasProvider}: fixed gas limit and max fee, no estimate needed;</li>
- *   <li>any other (public) chain -> web3j's {@link DynamicEIP1559GasProvider} (web3j 4.13+): max fee = 2 x base fee +
- *       the node's eth_maxPriorityFeePerGas; the gas limit is not taken from it but estimated per transaction here
+ *   <li>any other (public) chain -> web3j's {@link CappedDynamicEIP1559GasProvider} (web3j 6.1+): max fee = 2 x base fee
+ *       + the node's eth_maxPriorityFeePerGas, both capped at app.chain.gas.dynamic-max-fee-gwei; the gas limit is not taken from it but estimated per transaction here
  *       (with ChainClient's lagging-node handling) plus app.chain.gas.gas-limit-buffer-percent.</li>
  * </ul>
  * app.chain.gas.strategy = static / dynamic overrides the choice. Only the static provider uses the configured
@@ -119,9 +119,9 @@ public class ChainAwareGasProvider implements ContractEIP1559GasProvider {
             return new StaticEIP1559GasProvider(chainId, gwei(settings.staticMaxFeeGwei()), gwei(settings.priorityFeeGwei()),
                     BigInteger.valueOf(settings.staticGasLimit()));
         }
-        log.info("Chain {}: dynamic gas (limit = estimate + {}%, max fee = 2 x base fee + the node's priority fee)", chainId,
-                settings.gasLimitBufferPercent());
-        return new DynamicEIP1559GasProvider(web3j, chainId);
+        log.info("Chain {}: dynamic gas (limit = estimate + {}%, max fee = 2 x base fee + the node's priority fee, capped at {} gwei)",
+                chainId, settings.gasLimitBufferPercent(), settings.dynamicMaxFeeGwei());
+        return new CappedDynamicEIP1559GasProvider(web3j, chainId, gwei(settings.dynamicMaxFeeGwei()));
     }
 
     private static BigInteger gwei(BigDecimal value) {

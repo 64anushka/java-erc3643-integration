@@ -42,12 +42,15 @@ public class SettlementService {
     private final CashTokens cashTokens;
     private final SignerProvider signerProvider;
     private final StateStore stateStore;
+    private final CashApprovalStore cashApprovals;
 
-    public SettlementService(Contracts contracts, CashTokens cashTokens, SignerProvider signerProvider, StateStore stateStore) {
+    public SettlementService(Contracts contracts, CashTokens cashTokens, SignerProvider signerProvider, StateStore stateStore,
+                             CashApprovalStore cashApprovals) {
         this.contracts = contracts;
         this.cashTokens = cashTokens;
         this.signerProvider = signerProvider;
         this.stateStore = stateStore;
+        this.cashApprovals = cashApprovals;
     }
 
     public OperationResult settle(SettlementRequest request) {
@@ -90,6 +93,8 @@ public class SettlementService {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "The swap failed, nothing was exchanged and the offer "
                     + transferId + " was cancelled: " + errorMessage);
         }
+
+        cashApprovals.consume(investor); // the approval is used up: the DVD manager pulled exactly that cash
 
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("transferId", transferId);
@@ -136,6 +141,36 @@ public class SettlementService {
                     + cash.formatWithSymbol(investorCashAllowance) + " to the DVD manager but " + cash.formatWithSymbol(cashAmountRaw)
                     + " are needed - the investor must approve first (POST /api/settlements/cash-approval with bonds = "
                     + bonds + ")");
+        }
+        if (investorCashAllowance.compareTo(cashAmountRaw) > 0) {
+            // An approval is for one specific purchase. A larger one would stay usable for other amounts (and what is
+            // left after this settlement for another one), so the investor must approve exactly what is settled.
+            BigInteger approvedBonds = deal.pricePerBondRaw().signum() > 0 ? investorCashAllowance.divide(deal.pricePerBondRaw()) : BigInteger.ZERO;
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Investor " + investor + " has approved "
+                    + cash.formatWithSymbol(investorCashAllowance) + " (" + approvedBonds + " bonds) to the DVD manager, but this "
+                    + "settlement is for " + bonds + " bonds (" + cash.formatWithSymbol(cashAmountRaw) + "). The approval must "
+                    + "match the settlement exactly - the investor must approve again with bonds = " + bonds
+                    + " (POST /api/settlements/cash-approval), which replaces the old approval");
+        }
+        checkApprovalIsForThisDeal(deal, investor, cashAmountRaw);
+    }
+
+    /**
+     * The allowance is not tied to a deal on-chain (one cash token and one DVD manager serve every deal), so the
+     * approval must have been made through the cash-approval API for exactly this deal and amount.
+     */
+    private void checkApprovalIsForThisDeal(DeploymentState deal, String investor, BigInteger cashAmountRaw) {
+        var approval = cashApprovals.find(investor).orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST,
+                "No cash approval for " + deal.tokenName() + " (" + deal.token() + ") is on record for investor " + investor
+                        + " - the investor must approve first (POST /api/settlements/cash-approval)"));
+        if (!approval.bondToken().equalsIgnoreCase(deal.token())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "The cash approval of investor " + investor + " is for another deal ("
+                    + approval.bondToken() + "), not for " + deal.tokenName() + " (" + deal.token() + ") - the investor must "
+                    + "approve again for this deal (POST /api/settlements/cash-approval with tokenAddress = " + deal.token() + ")");
+        }
+        if (approval.amountRaw().compareTo(cashAmountRaw) != 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "The cash approval on record for investor " + investor
+                    + " is for another amount - the investor must approve again for exactly this settlement");
         }
     }
 

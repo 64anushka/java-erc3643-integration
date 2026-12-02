@@ -17,7 +17,7 @@
 
   <properties>
     <java.version>21</java.version>
-    <web3j.version>4.13.0</web3j.version>
+    <web3j.version>6.1.0</web3j.version>
     <springdoc.version>3.2.0</springdoc.version>
     <aws.sdk.version>2.28.16</aws.sdk.version>
   </properties>

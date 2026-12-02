@@ -32,7 +32,7 @@ Copy `.env.example` to `.env` in this folder (it is git-ignored) and fill it in:
 | `RPC_PROXY_USERNAME`, `RPC_PROXY_PASSWORD` | optional proxy credentials (sent when the proxy asks for them) |
 | `GAS_STRATEGY` | `auto` (default), `static` or `dynamic` - see "Gas" below |
 | `GAS_PRIORITY_FEE_GWEI` | static gas only: priority fee (tip) per gas, default `1.5` (dynamic gas uses the node's `eth_maxPriorityFeePerGas`) |
-| `GAS_LIMIT_BUFFER_PERCENT` | dynamic gas: gas limit = estimate + buffer (default `25`) |
+| `GAS_DYNAMIC_MAX_FEE_GWEI`, `GAS_LIMIT_BUFFER_PERCENT` | dynamic gas: cap on the max fee and tip (default `100` gwei, spike protection); gas limit = estimate + buffer (default `25`) |
 | `STATIC_GAS_LIMIT`, `STATIC_MAX_FEE_GWEI` | static gas: gas limit and max fee of every transaction (defaults 15,000,000 / 20) |
 | `APPROVAL_LISTENER_ENABLED` | `true` (default): the approval event listener starts with the app (needs `EVM_RPC_URL`) - see "Approval event listener" |
 | `APPROVAL_LISTENER_STRATEGY`, `EVM_WS_URL` | `polling` (default) or `websocket` (push subscription; needs the node's WebSocket URL) |
@@ -169,6 +169,17 @@ Then the investor:
 ```
 Sells `bonds` bonds from B&D to the investor for `bonds x price per bond` cash (delivery versus payment).
 The investor sends no transaction here, and the backend **never approves anything**; it only checks the approvals.
+The investor's cash approval must match the settlement **exactly** (`bonds x price`): a smaller one is refused, and so
+is a larger one, so an approval made for 10 bonds can never be used to buy 5 or to keep a left-over allowance for a later
+purchase. To change the number of bonds, approve again (`POST /api/settlements/cash-approval` replaces the old approval).
+
+An approval is also bound to **one deal**. On-chain an allowance only says "the DVD manager may move this investor's
+cash", and all deals share one cash token and one DVD manager, so an approval made for one deal's bonds could otherwise
+buy another deal's. The backend therefore records every approval it builds (investor, bond token, amount) in
+`cash-approvals.json` next to the deployment state file (git-ignored). A settlement is refused unless a recorded
+approval exists for exactly that deal and amount, and it uses the record up. An investor has one allowance slot, so
+approving for another deal replaces the previous record. An approval signed without this API has no record and cannot
+be used for a settlement.
 
 What it does (`SettlementService.settle`):
 
@@ -207,10 +218,10 @@ decimals than the token has is rejected (HTTP 400).
 | `GET /api/approvals/listener` | State of the approval listener |
 
 ### Approval event listener
-The backend listens for ERC-20 `Approval(owner, spender, value)` events on the **cash token and the bond token of
-every deployed deal** and stores them in a database. So an investor's cash approval to the DVD manager is recorded
-even when the investor sent it from its own wallet, and B&D's bond approval (mint API) too. A newly deployed deal is
-watched without a restart. `APPROVAL_LISTENER_EXTRA_CONTRACTS` adds more ERC-20 contracts.
+The backend listens for ERC-20 `Approval(owner, spender, value)` events on the **cash token of every deployed
+deal** and stores them in a database. So an investor's cash approval to the DVD manager is recorded even when the
+investor sent it from its own wallet. (The bond token is not watched: B&D's bond approval is sent by the backend
+itself, in the mint API.) A newly deployed deal is watched without a restart. `APPROVAL_LISTENER_EXTRA_CONTRACTS` adds more ERC-20 contracts.
 
 How it listens (`bondpoc.events.ApprovalListener`), chosen with `APPROVAL_LISTENER_STRATEGY`:
 - `polling` (default): every `APPROVAL_LISTENER_POLL_INTERVAL_MS` (default 12 s) `eth_getLogs` is read from the block
@@ -307,7 +318,7 @@ id when it is first needed:
 | Chain | Provider | Gas limit | Priority fee (tip) | Max fee |
 |---|---|---|---|---|
 | local test chain: `app.chain.gas.local-chain-ids` (default 1337 Besu / Ganache, 31337 Hardhat / Anvil) | web3j `StaticEIP1559GasProvider` | `STATIC_GAS_LIMIT` | `GAS_PRIORITY_FEE_GWEI` | `STATIC_MAX_FEE_GWEI` |
-| any other (public) chain | web3j `DynamicEIP1559GasProvider` (web3j 4.13+) | `eth_estimateGas` + `GAS_LIMIT_BUFFER_PERCENT` | node's `eth_maxPriorityFeePerGas` | 2 x base fee + tip |
+| any other (public) chain | web3j `CappedDynamicEIP1559GasProvider` (web3j 6.1+) | `eth_estimateGas` + `GAS_LIMIT_BUFFER_PERCENT` | node's `eth_maxPriorityFeePerGas`, at most `GAS_DYNAMIC_MAX_FEE_GWEI` | 2 x base fee + tip, at most `GAS_DYNAMIC_MAX_FEE_GWEI` |
 
 `GAS_STRATEGY=static` or `dynamic` forces one of them. In both cases the gas limit is capped at the block gas limit
 and the max fee is never below the tip. With static gas nothing is estimated, so a transaction that would revert is

@@ -30,7 +30,7 @@ import org.web3j.protocol.websocket.WebSocketService;
 import org.web3j.protocol.websocket.events.LogNotification;
 
 /**
- * Stores the ERC-20 Approval events of the cash and bond token of every deployed deal (plus
+ * Stores the ERC-20 Approval events of the cash token of every deployed deal (plus
  * app.approval-listener.extra-contracts).
  *
  * <p>Two ways to get the events (app.approval-listener.strategy):
@@ -317,12 +317,11 @@ public class ApprovalListener {
 
     // ================================================================== helpers
 
-    /** Lowercase, without duplicates: every deal's cash token and bond token, plus the extra contracts. */
+    /** Lowercase, without duplicates: every deal's cash token, plus the extra contracts. */
     public List<String> watchedContracts() {
         Set<String> addresses = new LinkedHashSet<>();
         for (DeploymentState deal : stateStore.all()) {
             addresses.add(deal.cashToken().toLowerCase());
-            addresses.add(deal.token().toLowerCase());
         }
         if (properties.extraContracts() != null) {
             properties.extraContracts().stream().filter(a -> !a.isBlank()).forEach(a -> addresses.add(a.trim().toLowerCase()));

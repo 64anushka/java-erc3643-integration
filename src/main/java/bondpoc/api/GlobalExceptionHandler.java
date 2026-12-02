@@ -44,11 +44,12 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     ResponseEntity<Map<String, String>> other(Exception e) {
-        log.error("Unhandled error", e);
-        if (e instanceof ErrorResponse springError) { // e.g. unknown URL (404) or wrong HTTP method (405)
+        if (e instanceof ErrorResponse springError) { // e.g. unknown URL (404) or wrong HTTP method (405): the client's mistake
+            log.debug("Request rejected: {}", e.getMessage());
             return ResponseEntity.status(springError.getStatusCode())
                     .body(Map.of("error", ExceptionMessages.causeOrSelfMessage(e)));
         }
+        log.error("Unhandled error", e);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(Map.of("error", ExceptionMessages.causeOrSelfMessage(e)));
     }
