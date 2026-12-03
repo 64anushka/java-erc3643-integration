@@ -97,6 +97,8 @@ public class Contracts {
             return call.send();
         } catch (ApiException e) {
             throw e; // e.g. the RPC URL is not configured
+        } catch (TxOutcomeUnknownException e) {
+            throw new TxOutcomeUnknownException(e.hash(), label + ": " + e.getMessage(), e); // keeps the type: sent, maybe mined
         } catch (ChainException e) {
             throw new ChainException(label + ": " + e.getMessage(), e);
         } catch (TransactionException e) {

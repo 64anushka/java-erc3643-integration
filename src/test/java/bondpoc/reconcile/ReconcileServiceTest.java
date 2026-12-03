@@ -85,6 +85,7 @@ class ReconcileServiceTest {
 
     private FakeEthNode node;
     private Web3j web3j;
+    private Web3j stateWeb3j;
     private JdbcClient jdbc;
     private ReconcileStore store;
     private StateStore stateStore;
@@ -112,7 +113,9 @@ class ReconcileServiceTest {
         healthyPlatform();
         AppProperties app = new AppProperties(new AppProperties.Chain(node.url(), 10, null, null), null,
                 dir.resolve("deployment-state.json").toString(), dir.resolve("implementations-state.json").toString(), null);
-        stateStore = new StateStore(app);
+        HttpService stateHttp = new HttpService(node.url());
+        stateWeb3j = Web3j.build(stateHttp);
+        stateStore = new StateStore(app, new ChainClient(app, stateWeb3j, stateHttp));
         platformStore = new PlatformStore(app);
         store = new ReconcileStore(jdbc);
         checkpoints = new SyncCheckpointService(checkpointRepository);
@@ -124,6 +127,7 @@ class ReconcileServiceTest {
         if (web3j != null) {
             web3j.shutdown();
         }
+        stateWeb3j.shutdown();
         node.close();
     }
 

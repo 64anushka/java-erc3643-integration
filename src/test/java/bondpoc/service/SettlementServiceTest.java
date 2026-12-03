@@ -12,8 +12,10 @@ import static org.mockito.Mockito.when;
 import bondpoc.api.ApiException;
 import bondpoc.chain.CashToken;
 import bondpoc.chain.CashTokens;
+import bondpoc.chain.ChainException;
 import bondpoc.chain.Contracts;
 import bondpoc.chain.SignerProvider;
+import bondpoc.chain.TxOutcomeUnknownException;
 import bondpoc.chain.TxSigner;
 import bondpoc.chain.contracts.DVDTransferManager;
 import bondpoc.chain.contracts.ERC20;
@@ -21,6 +23,7 @@ import bondpoc.chain.contracts.IdentityRegistry;
 import bondpoc.chain.contracts.Token;
 import bondpoc.dto.SettlementRequest;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.function.Supplier;
@@ -31,8 +34,12 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
+import org.web3j.crypto.Hash;
 import org.web3j.crypto.Keys;
 import org.web3j.protocol.core.RemoteFunctionCall;
+import org.web3j.protocol.core.methods.response.Log;
+import org.web3j.protocol.core.methods.response.TransactionReceipt;
+import org.web3j.utils.Numeric;
 
 /** The settlement checks everything before the first transaction: a failed check must send nothing. */
 @ExtendWith(MockitoExtension.class)
@@ -45,6 +52,7 @@ class SettlementServiceTest {
     private static final String INVESTOR = Keys.toChecksumAddress("0x70997970c51812dc3a010c7d01b50e0d17dc79c8");
     private static final BigInteger PRICE = BigInteger.valueOf(99_900_000); // 99.9 EURd
     private static final long BONDS = 10;
+    private static final String TRANSFER_ID = "0x" + "ab".repeat(32);
 
     @Mock private Contracts contracts;
     @Mock private SignerProvider signerProvider;
@@ -141,6 +149,72 @@ class SettlementServiceTest {
                 .hasMessageContaining("No cash approval for Bond")
                 .hasMessageContaining("is on record");
         verify(contracts, never()).receipt(any(), any());
+    }
+
+    // ------------------------------------------------------------------ the swap fails
+
+    @Test
+    void aSwapThatIsNotConfirmedIsNotCancelledAndKeepsTheApproval() {
+        readyToSwap();
+        when(contracts.send(eq("dvd.takeDVDTransfer"), any())).thenThrow(new TxOutcomeUnknownException("0xabc",
+                "dvd.takeDVDTransfer: Transaction 0xabc was not mined within 300s (it was sent and may still be mined)"));
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("0xabc")
+                .hasMessageContaining("was NOT cancelled")
+                .satisfies(e -> assertThat(((ApiException) e).status()).isEqualTo(HttpStatus.GATEWAY_TIMEOUT));
+        verify(contracts, never()).send(eq("dvd.cancelDVDTransfer"), any()); // it would race the swap
+        verify(cashApprovals, never()).consume(any());
+    }
+
+    @Test
+    void aRevertedSwapCancelsTheOffer() {
+        readyToSwap();
+        when(contracts.send(eq("dvd.takeDVDTransfer"), any())).thenThrow(new ChainException("dvd.takeDVDTransfer reverted"));
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("nothing was exchanged and the offer " + TRANSFER_ID + " was cancelled")
+                .satisfies(e -> assertThat(((ApiException) e).status()).isEqualTo(HttpStatus.BAD_GATEWAY));
+        verify(contracts).send(eq("dvd.cancelDVDTransfer"), any());
+        verify(cashApprovals, never()).consume(any());
+    }
+
+    @Test
+    void aRevertedSwapWhoseCancelFailsDoesNotClaimTheOfferWasCancelled() {
+        readyToSwap();
+        when(contracts.send(eq("dvd.takeDVDTransfer"), any())).thenThrow(new ChainException("dvd.takeDVDTransfer reverted"));
+        when(contracts.send(eq("dvd.cancelDVDTransfer"), any())).thenThrow(new ChainException("node unreachable"));
+
+        assertThatThrownBy(this::settle)
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("cancelling the offer " + TRANSFER_ID + " failed, so it may still be open")
+                .hasMessageContaining("node unreachable")
+                .hasMessageNotContaining("was cancelled");
+    }
+
+    /** Every check passes and the offer is made (step 11); the swap (step 12) is up to the test. */
+    private void readyToSwap() {
+        BigInteger cash = readyWithExactAllowance();
+        when(cashApprovals.find(INVESTOR)).thenReturn(java.util.Optional.of(
+                new CashApprovalStore.Approval(INVESTOR, TOKEN.toLowerCase(), cash, Instant.now())));
+        when(contracts.receipt(eq("dvd.initiateDVDTransfer"), any())).thenReturn(initiatedReceipt());
+    }
+
+    /** The receipt of initiateDVDTransfer, with its DVDTransferInitiated event (the transfer id is topic 1). */
+    private static TransactionReceipt initiatedReceipt() {
+        String topic = Numeric.toHexString(Hash.sha3(
+                "DVDTransferInitiated(bytes32,address,address,uint256,address,address,uint256)".getBytes(StandardCharsets.UTF_8)));
+        String zero = "0".repeat(64);
+        Log event = new Log(false, "0x0", "0x0", "0xa1", "0xb1", "0x1", DVD, "0x" + zero.repeat(4), null,
+                List.of(topic, TRANSFER_ID, "0x" + zero, "0x" + zero));
+        TransactionReceipt receipt = new TransactionReceipt();
+        receipt.setTransactionHash("0xa1");
+        receipt.setBlockNumber("0x1");
+        receipt.setGasUsed("0x1");
+        receipt.setLogs(List.of(event));
+        return receipt;
     }
 
     /** Every check up to the cash allowance passes, and the on-chain allowance is exactly the settlement's cash. */

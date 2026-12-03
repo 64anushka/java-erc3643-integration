@@ -107,7 +107,9 @@ What it does, in order (`DeploymentService.deploy`):
 | **Step 8** | **Whitelisting** (see below). |
 | Funding | Mints `cashPerWallet` test cash to every investor, so they can pay for bonds. |
 
-The deal is saved in `deployment-state.json` (all deals, newest last).
+The deal is saved in `deployment-state.json` per chain id (all deals, newest last). The API only sees the deals of the
+chain `EVM_RPC_URL` points at; deals of an older file without chain ids are assigned to the first chain on which their
+token has contract code.
 
 A token name can be deployed only once per admin (the factory uses it in the CREATE2 salt), so every deployment
 needs a new `tokenName`. If a deployment fails after Step 7, deploy again with a new name.
@@ -178,8 +180,8 @@ cash", and all deals share one cash token and one DVD manager, so an approval ma
 buy another deal's. The backend therefore records every approval it builds (investor, bond token, amount) in
 `cash-approvals.json` next to the deployment state file (git-ignored). A settlement is refused unless a recorded
 approval exists for exactly that deal and amount, and it uses the record up. An investor has one allowance slot, so
-approving for another deal replaces the previous record. An approval signed without this API has no record and cannot
-be used for a settlement.
+approving for another deal replaces the previous record (per chain). An approval signed without this API has no record
+and cannot be used for a settlement. Records of an older file without chain ids are dropped: the investor approves again.
 
 What it does (`SettlementService.settle`):
 
@@ -190,7 +192,10 @@ What it does (`SettlementService.settle`):
 2. **Step 11** - B&D calls `initiateDVDTransfer` on the DVD manager: the offer (bonds, investor, cash amount).
 3. **Step 12** - B&D calls `takeDVDTransfer` (allowed because B&D is the token agent). In **one transaction** the DVD
    manager moves the bonds B&D -> investor and the cash investor -> B&D. Either both move or nothing moves.
-   If this step fails, the offer is cancelled and an error is returned.
+   If the swap reverts, nothing moved: the offer is cancelled and HTTP 502 is returned (saying so if the cancel failed
+   too, i.e. the offer may still be open). If the swap was sent but is not confirmed in time (or the node cannot be
+   asked), it may still be mined: the offer is **not** cancelled, the approval is kept, and HTTP 504 names the
+   transaction to check before settling again.
 
 The response contains the `transferId` and the new bond and cash balances of the investor and B&D
 (`cashSymbol`, `cashAmount`, `investorCashBalance`, `bndCashBalance`).

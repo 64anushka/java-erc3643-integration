@@ -212,6 +212,9 @@ public class ChainClient {
     /**
      * Waits until the transaction is mined and returns its receipt, without checking its status (the caller does).
      * Reads and gas estimates afterwards look at a block that includes it.
+     *
+     * @throws TxOutcomeUnknownException if no receipt came within the timeout or the node could not be asked: the
+     *                                   transaction was sent and may still be mined
      */
     TransactionReceipt awaitReceipt(String hash) {
         long deadline = System.currentTimeMillis() + props.chain().receiptTimeoutSeconds() * 1000;
@@ -229,9 +232,11 @@ public class ChainClient {
                 sleep(1500);
             }
         } catch (IOException e) {
-            throw new ChainException("eth_getTransactionReceipt failed for tx " + hash + ": " + e.getMessage(), e);
+            throw new TxOutcomeUnknownException(hash, "eth_getTransactionReceipt failed for tx " + hash + " (it was sent and "
+                    + "may still be mined): " + e.getMessage(), e);
         }
-        throw new ChainException("Transaction " + hash + " was not mined within " + props.chain().receiptTimeoutSeconds() + "s");
+        throw new TxOutcomeUnknownException(hash, "Transaction " + hash + " was not mined within "
+                + props.chain().receiptTimeoutSeconds() + "s (it was sent and may still be mined)");
     }
 
     /**

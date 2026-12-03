@@ -7,6 +7,7 @@ import bondpoc.chain.CashTokens;
 import bondpoc.chain.ChainException;
 import bondpoc.chain.Contracts;
 import bondpoc.chain.SignerProvider;
+import bondpoc.chain.TxOutcomeUnknownException;
 import bondpoc.chain.contracts.DVDTransferManager;
 import bondpoc.chain.contracts.ERC20;
 import bondpoc.chain.contracts.IdentityRegistry;
@@ -16,6 +17,7 @@ import bondpoc.dto.SettlementRequest;
 import java.math.BigInteger;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -87,10 +89,26 @@ public class SettlementService {
         try {
             steps.run("Step 12: B&D executes takeDVDTransfer (atomic bonds <-> cash swap)",
                     () -> steps.tx(contracts.send("dvd.takeDVDTransfer", dvd.takeDVDTransfer(transferIdBytes))));
+        } catch (TxOutcomeUnknownException swapPending) {
+            // Sent, but not known to be mined: it may still swap. A cancel now would race it (and reuse its nonce), so
+            // nothing is cancelled and the approval stays on record until the outcome is known.
+            log.error("Swap of offer {} not confirmed (tx {}): {}", transferId, swapPending.hash(), swapPending.getMessage());
+            throw new ApiException(HttpStatus.GATEWAY_TIMEOUT, "The swap transaction " + swapPending.hash() + " was sent but "
+                    + "is not confirmed yet, so it is unknown whether the bonds and the cash were exchanged. The offer "
+                    + transferId + " was NOT cancelled. Check the transaction before settling again: if it was mined, the "
+                    + "settlement is done; if it was dropped, the offer is still open. Cause: "
+                    + ExceptionMessages.causeOrSelfMessage(swapPending));
         } catch (RuntimeException swapFailed) {
-            cancelOffer(dvd, transferId, transferIdBytes);
-            log.error("Swap failed, offer {} cancelled: {}", transferId, swapFailed.getMessage());
+            // Reverted, or refused before it was sent: either way nothing moved (the swap is atomic).
             String errorMessage = ExceptionMessages.causeOrSelfMessage(swapFailed);
+            Optional<String> cancelError = cancelOffer(dvd, transferId, transferIdBytes);
+            if (cancelError.isPresent()) {
+                log.error("Swap failed and offer {} could not be cancelled: {}", transferId, swapFailed.getMessage());
+                throw new ApiException(HttpStatus.BAD_GATEWAY, "The swap failed and nothing was exchanged, but cancelling the "
+                        + "offer " + transferId + " failed, so it may still be open (" + cancelError.get() + "). Swap error: "
+                        + errorMessage);
+            }
+            log.error("Swap failed, offer {} cancelled: {}", transferId, swapFailed.getMessage());
             throw new ApiException(HttpStatus.BAD_GATEWAY, "The swap failed, nothing was exchanged and the offer "
                     + transferId + " was cancelled: " + errorMessage);
         }
@@ -175,12 +193,18 @@ public class SettlementService {
         }
     }
 
-    /** Best effort: if the swap failed, do not leave an open offer behind. */
-    private void cancelOffer(DVDTransferManager dvd, String transferId, byte[] transferIdBytes) {
+    /**
+     * Best effort: if the swap failed, do not leave an open offer behind.
+     *
+     * @return empty if the cancel was mined, else why it was not
+     */
+    private Optional<String> cancelOffer(DVDTransferManager dvd, String transferId, byte[] transferIdBytes) {
         try {
             contracts.send("dvd.cancelDVDTransfer", dvd.cancelDVDTransfer(transferIdBytes));
+            return Optional.empty();
         } catch (RuntimeException cancelFailed) {
             log.warn("Could not cancel DVD transfer {}: {}", transferId, cancelFailed.getMessage());
+            return Optional.of(ExceptionMessages.causeOrSelfMessage(cancelFailed));
         }
     }
 }
