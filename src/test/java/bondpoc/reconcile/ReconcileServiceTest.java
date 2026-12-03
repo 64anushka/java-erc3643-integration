@@ -156,6 +156,17 @@ class ReconcileServiceTest {
     }
 
     @Test
+    void findingsCanBeReadInPages() {
+        store.raise(1, "TEST", "first", "INFO", "first");
+        store.raise(1, "TEST", "second", "INFO", "second");
+        store.raise(1, "TEST", "third", "INFO", "third");
+
+        assertThat(store.findings(null, 2, 1))
+                .extracting(Finding::subject)
+                .containsExactly("second", "first");
+    }
+
+    @Test
     void aSecondRunReadsOnlyTheNewBlocksAndImportsNothingTwice() {
         factoryDeploys(TOKEN_A, REGISTRY_A, COMPLIANCE_A, 150, "0xd1", ADMIN);
         answers.put(selector("name"), text("Bond A"));
@@ -207,7 +218,7 @@ class ReconcileServiceTest {
         DeploymentState priced = service.setPrice(TOKEN_A, new BigDecimal("99.9"));
 
         assertThat(priced.pricePerBondRaw()).isEqualTo(PRICE);
-        assertThat(stateStore.all().get(0).pricePerBondRaw()).isEqualTo(PRICE);
+        assertThat(stateStore.all().getFirst().pricePerBondRaw()).isEqualTo(PRICE);
     }
 
     // ------------------------------------------------------------------ B: orphans
@@ -252,8 +263,8 @@ class ReconcileServiceTest {
         service(props("flag", "chain-wins", "import")).run("MANUAL");
 
         assertThat(stateStore.all()).extracting(DeploymentState::token).containsExactly(TOKEN_A, TOKEN_B);
-        assertThat(stateStore.all().get(0).identityRegistry()).isEqualTo(REGISTRY_A);
-        assertThat(stateStore.all().get(0).pricePerBondRaw()).isEqualTo(PRICE);
+        assertThat(stateStore.all().getFirst().identityRegistry()).isEqualTo(REGISTRY_A);
+        assertThat(stateStore.all().getFirst().pricePerBondRaw()).isEqualTo(PRICE);
         assertThat(store.findings(ReconcileStore.RESOLVED)).extracting(Finding::type).contains("DETAILS_MISMATCH");
     }
 
@@ -264,7 +275,7 @@ class ReconcileServiceTest {
 
         service(props("flag", "report-only", "import")).run("MANUAL");
 
-        assertThat(stateStore.all().get(0).identityRegistry()).isEqualTo("0x00000000000000000000000000000000000000ee");
+        assertThat(stateStore.all().getFirst().identityRegistry()).isEqualTo("0x00000000000000000000000000000000000000ee");
         assertThat(store.findings(ReconcileStore.OPEN)).extracting(Finding::type).containsExactly("DETAILS_MISMATCH");
     }
 

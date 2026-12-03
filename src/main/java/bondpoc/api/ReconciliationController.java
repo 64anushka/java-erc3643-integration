@@ -26,6 +26,8 @@ import org.springframework.web.bind.annotation.RestController;
 @Tag(name = "6. Reconciliation", description = "Checks that the deals the TREXFactory created match the deals the backend "
         + "knows, and that the platform wiring and deployer permissions are unchanged. Runs hourly; findings are listed here.")
 public class ReconciliationController {
+    private static final int MAX_FINDING_PAGE_SIZE = 500;
+
     private final ReconcileService service;
     private final ReconcileStore store;
 
@@ -55,9 +57,12 @@ public class ReconciliationController {
 
     @GetMapping("/findings")
     @Operation(summary = "Findings, newest first", description = "status = OPEN or RESOLVED (repairs the job made are RESOLVED rows); "
-            + "without it, both. At most 500.")
-    public List<ReconcileStore.Finding> findings(@RequestParam(required = false) String status) {
-        return store.findings(status == null || status.isBlank() ? null : status.toUpperCase());
+            + "without it, both. Offset-based pagination, up to 500 findings per request.")
+    public List<ReconcileStore.Finding> findings(@RequestParam(required = false) String status,
+                                                @RequestParam(defaultValue = "0") long offset,
+                                                @RequestParam(defaultValue = "10") int size) {
+        int pageSize = Math.clamp(size, 1, MAX_FINDING_PAGE_SIZE);
+        return store.findings(status == null || status.isBlank() ? null : status.toUpperCase(), pageSize, Math.max(offset, 0));
     }
 
     public record PriceRequest(@NotNull @Positive BigDecimal pricePerBond) {}

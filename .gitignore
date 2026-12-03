@@ -6,3 +6,5 @@ cash-approvals.json
 .vscode/
 # embedded H2 database of the approval listener
 data/
+
+.idea/
