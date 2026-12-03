@@ -39,6 +39,9 @@ Copy `.env.example` to `.env` in this folder (it is git-ignored) and fill it in:
 | `APPROVAL_LISTENER_POLL_INTERVAL_MS` | polling: how often `eth_getLogs` runs; always: how often the watched contracts are re-checked (default `12000`) |
 | `APPROVAL_LISTENER_START_BLOCK` | first run only: block to start from (empty = current block; older ones via `POST /api/approvals/backfill`) |
 | `APPROVAL_LISTENER_BATCH_SIZE`, `APPROVAL_LISTENER_EXTRA_CONTRACTS` | blocks per `eth_getLogs` call of the catch-up and backfill (default `99`); extra ERC-20 contracts to watch (comma-separated) |
+| `RECONCILE_ENABLED`, `RECONCILE_INTERVAL_MS` | `true` (default): the factory reconciliation runs hourly (first run 30 s after start) - see "Factory reconciliation" |
+| `RECONCILE_START_BLOCK` | first scan only: block to start from (empty = the factory's saved deployment block; set it for a platform saved before that block was recorded) |
+| `RECONCILE_ORPHAN_POLICY`, `RECONCILE_DETAILS_POLICY`, `RECONCILE_MISSING_POLICY` | what to do on a difference: `flag` / `ignore` / `remove`; `chain-wins` / `report-only`; `import` / `report-only` |
 | `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | optional: Postgres for the stored events; leave unset for the embedded H2 file database in `./data` |
 
 Never commit `.env` or share it in chat: it holds the admin key.
@@ -221,6 +224,23 @@ decimals than the token has is rejected (HTTP 400).
 | `GET /api/approvals` | Stored ERC-20 Approval events (see "Approval event listener" below) |
 | `POST /api/approvals/backfill` | Scans a block range for approval events and stores the missing ones |
 | `GET /api/approvals/listener` | State of the approval listener |
+| `POST /api/reconciliation/run` | Runs the factory reconciliation now (409 while a deployment / mint / settlement runs) |
+| `GET /api/reconciliation/last` | The last run and the findings still open |
+| `GET /api/reconciliation/findings` | Findings, newest first (`status=OPEN` or `RESOLVED`, `offset`, `size` up to 500) |
+| `POST /api/reconciliation/deals/{token}/price` | Sets the price per bond of an imported deal, `{"pricePerBond": 99.9}` |
+
+### Factory reconciliation
+Once an hour (and on `POST /api/reconciliation/run`) `bondpoc.reconcile.ReconcileService` compares what the backend
+saved with the chain, read-only: it scans the events of the TREXFactory and the TREXGateway from its own checkpoint
+(`factory-reconcile`), checks that the factory is still owned by the gateway, that the admin is still a deployer and
+that public deployment is off, and compares every deal our admin created with the saved deals. Differences become
+findings (`OPEN` / `RESOLVED`); what is repaired is set by `RECONCILE_*_POLICY`: a deal missing locally is imported
+(its price is unknown, so settlement and cash approval are refused until `POST /api/reconciliation/deals/{token}/price`),
+differing details take the chain's values, a saved deal without contract code is flagged. Full description:
+[docs/reconciliation.md](docs/reconciliation.md).
+
+Saved deals and cash approvals are kept per chain id: the API only sees the deals of the chain `EVM_RPC_URL` points
+at, so the reconciliation cannot take another chain's deals for orphans.
 
 ### Approval event listener
 The backend listens for ERC-20 `Approval(owner, spender, value)` events on the **cash token of every deployed
@@ -273,10 +293,12 @@ service/   What happens, step by step:
              BondService        POST /api/bonds/mint
              CashApprovalService POST /api/settlements/cash-approval (unsigned investor transaction)
              SettlementService  POST /api/settlements
-             PlatformStore / StateStore   the two JSON files (platform per chain / deals)
+             CashApprovalStore  which deal and amount each investor's cash approval is for (per chain)
+             PlatformStore / StateStore   the JSON files (platform per chain / deals per chain)
              JobService / StepRecorder    runs a deployment in the background and records its steps
 model/     Plain data: PlatformContracts (platform addresses; null = still to deploy), Amounts (token / ETH amounts)
 events/    The approval event listener: ApprovalListener (WebSocket push or polling, reconnect, checkpoint), ApprovalCatchUp (batched eth_getLogs), RpcLogFetcher (retries), ApprovalStore, ApprovalEvent entity + repository
+reconcile/ The hourly factory reconciliation: ReconcileService (scan, platform check, deals), ReconcileScheduler, FactoryEventHandlers (one handler per event), DealImporter, ChainReads, ReconcileStore (runs, findings)
 config/    Web3Config: the web3j beans (HttpService with optional proxy, Web3j, admin TransactionManager, gas provider)
 chain/     Everything blockchain-specific:
              contracts/         typed web3j contract wrappers (see "Contract wrappers" below)
@@ -357,7 +379,11 @@ shows up as a compile error in the service that calls it instead of a failed tra
 - `ContractsFlowTest`: wrapper -> transaction manager -> signed raw transaction against an in-process fake JSON-RPC
   node (`FakeEthNode`): signer, nonces, static vs. dynamic gas by chain id, receipts, events, reverts.
 - `Web3ConfigTest`: RPC requests go through the configured HTTP proxy, with and without credentials.
-- `BondServiceTest`, `SettlementServiceTest`: service logic with mocked wrappers (Mockito).
+- `BondServiceTest`, `SettlementServiceTest`: service logic with mocked wrappers (Mockito), including the swap that
+  reverts (502) and the swap that is not confirmed (504, no cancel).
+- `StateStoreTest`, `CashApprovalStoreTest`: deals and approvals per chain id, taking over files from older versions.
+- `ReconcileServiceTest`, `ImportedDealGuardTest`: the reconciliation checks and policies against the fake node; an
+  imported deal without a price cannot be settled or approved.
 - `CashTokenTest`: amounts converted with the cash token's own decimals (0, 6, 18).
 - `ApprovalListenerTest`: the approval listener against the fake node (eth_blockNumber / eth_getLogs), storing into an
   in-memory H2 built by the Flyway migrations: catch-up from the start block, new events, restart from the checkpoint,
