@@ -38,6 +38,9 @@ public class ReconcileStore {
         KeyHolder keys = new GeneratedKeyHolder();
         jdbc.sql("insert into reconciliation_run (started_at, trigger_type, status) values (:at, :trigger, 'RUNNING')")
                 .param("at", now()).param("trigger", trigger).update(keys, "id");
+        if(keys.getKey() == null) {
+            throw new IllegalStateException("Failed to insert reconciliation_run");
+        }
         return keys.getKey().longValue();
     }
 
@@ -86,13 +89,18 @@ public class ReconcileStore {
     }
 
     public List<Finding> findings(String status) {
+        return findings(status, 500, 0);
+    }
+
+    public List<Finding> findings(String status, int limit, long offset) {
         String sql = "select * from reconciliation_finding "
                 + (status == null ? "" : "where status = :status ")
-                + "order by id desc limit 500";
+                + "order by id desc limit :limit offset :offset";
         JdbcClient.StatementSpec spec = jdbc.sql(sql);
         if (status != null) {
             spec = spec.param("status", status);
         }
+        spec = spec.param("limit", limit).param("offset", offset);
         return spec.query(ReconcileStore::finding).list();
     }
 
