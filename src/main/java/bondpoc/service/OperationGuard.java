@@ -19,6 +19,11 @@ public class OperationGuard {
         }
     }
 
+    /** For background jobs: false instead of an error if another operation is running. */
+    public boolean tryAcquire() {
+        return permit.tryAcquire();
+    }
+
     public void release() {
         permit.release();
     }

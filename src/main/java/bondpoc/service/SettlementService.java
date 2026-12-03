@@ -55,6 +55,7 @@ public class SettlementService {
 
     public OperationResult settle(SettlementRequest request) {
         DeploymentState deal = stateStore.require(request.tokenAddress());
+        CashApprovalService.requirePrice(deal);
         String bndAddress = signerProvider.admin().address();
         String investor = Keys.toChecksumAddress(request.investorAddress());
         BigInteger bonds = BigInteger.valueOf(request.bonds());

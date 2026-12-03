@@ -44,7 +44,9 @@ public class FakeEthNode implements AutoCloseable {
     /** Every transaction the node accepted, in order. */
     final List<SignedRawTransaction> sent = new ArrayList<>();
     /** Answers eth_call: calldata -> 0x-hex result. */
-    Function<String, String> calls = data -> "0x";
+    public Function<String, String> calls = data -> "0x";
+    /** Addresses (lowercase) that have no contract code: eth_getCode answers 0x for them. */
+    public final java.util.Set<String> noCode = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** Logs to put into the receipt of a transaction (calldata -> logs). */
     Function<SignedRawTransaction, List<ObjectNode>> logs = tx -> List.of();
     /** When set, the next mined transaction reverts (status 0x0). */
@@ -130,7 +132,7 @@ public class FakeEthNode implements AutoCloseable {
             case "eth_chainId" -> json.valueToTree(hex(chainId));
             case "eth_blockNumber" -> json.valueToTree(hex(block));
             case "eth_maxPriorityFeePerGas" -> json.valueToTree(hex(1_000_000_000L));
-            case "eth_getCode" -> json.valueToTree("0x6080");
+            case "eth_getCode" -> json.valueToTree(noCode.contains(params.get(0).asText().toLowerCase()) ? "0x" : "0x6080");
             case "eth_getTransactionCount" -> json.valueToTree(hex(txCount.getOrDefault(params.get(0).asText().toLowerCase(), 0L)));
             case "eth_getBlockByNumber" -> latestBlock();
             case "eth_estimateGas" -> {

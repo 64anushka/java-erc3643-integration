@@ -49,6 +49,10 @@ public class PlatformContracts {
     @JsonAlias("dvd")
     public String dvdManager;
 
+    /** Blocks the TREXFactory and the gateway were deployed in (where the reconciliation job starts scanning); null = unknown. */
+    public Long factoryBlock;
+    public Long gatewayBlock;
+
     /** The admin wallet that deployed (and owns) the platform contracts. */
     public String admin;
 
@@ -78,5 +82,7 @@ public class PlatformContracts {
         idFactory = null;
         trexFactory = null;
         gateway = null;
+        factoryBlock = null;
+        gatewayBlock = null;
     }
 }

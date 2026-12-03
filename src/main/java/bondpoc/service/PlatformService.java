@@ -162,17 +162,21 @@ public class PlatformService {
                         (w, tm, gas) -> ImplementationAuthority.deploy(w, tm, gas, identityImplementation)));
                 platform.idFactory = deployed(steps, contracts.deploy("IdFactory",
                         (w, tm, gas) -> IdFactory.deploy(w, tm, gas, identityAuthority)));
-                platform.trexFactory = deployed(steps, contracts.deploy("TREXFactory",
+                TxResult factoryTx = contracts.deploy("TREXFactory",
                         (w, tm, gas) -> TREXFactory.deploy(w, tm, gas, artifactStore.trex("TREXFactory"),
-                                platform.implementationAuthority, platform.idFactory)));
+                                platform.implementationAuthority, platform.idFactory));
+                platform.trexFactory = deployed(steps, factoryTx);
+                platform.factoryBlock = blockOf(factoryTx);
                 // lets the TREXFactory create token identities
                 steps.tx(contracts.send("idFactory.addTokenFactory",
                         contracts.load(IdFactory::load, platform.idFactory).addTokenFactory(platform.trexFactory)));
             });
             steps.run("Step 4: deploy TREXGateway (owns the factory)", () -> {
                 // public deployments disabled: only approved deployers
-                platform.gateway = deployed(steps, contracts.deploy("TREXGateway",
-                        (w, tm, gas) -> TREXGateway.deploy(w, tm, gas, artifactStore.trex("TREXGateway"), platform.trexFactory, false)));
+                TxResult gatewayTx = contracts.deploy("TREXGateway",
+                        (w, tm, gas) -> TREXGateway.deploy(w, tm, gas, artifactStore.trex("TREXGateway"), platform.trexFactory, false));
+                platform.gateway = deployed(steps, gatewayTx);
+                platform.gatewayBlock = blockOf(gatewayTx);
                 steps.tx(contracts.send("factory.transferOwnership",
                         contracts.load(Ownable::load, platform.trexFactory).transferOwnership(platform.gateway)));
                 steps.tx(contracts.send("gateway.addDeployer",
@@ -286,6 +290,11 @@ public class PlatformService {
     }
 
     /** Records a deployment transaction on the current step and returns the new contract's address. */
+    /** The block a deployment was mined in (where the reconciliation job starts scanning). */
+    private static Long blockOf(TxResult deployment) {
+        return deployment.blockNumber() == null ? null : deployment.blockNumber().longValue();
+    }
+
     private static String deployed(StepRecorder steps, TxResult deployment) {
         return steps.tx(deployment).contractAddress();
     }

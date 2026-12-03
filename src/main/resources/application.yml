@@ -80,6 +80,21 @@ app:
     new-contract-lookback-blocks: 1000   # a new deal's contracts are scanned from this far before the last processed block
     extra-contracts: ${APPROVAL_LISTENER_EXTRA_CONTRACTS:}
 
+  # Factory reconciliation: compares the deals the TREXFactory created with the saved ones (POST /api/reconciliation/run).
+  # What to do when they differ (the customer's choice):
+  #   orphan-policy  (saved deal not on-chain):          flag | ignore | remove
+  #   details-policy (deal differs from the chain):      chain-wins | report-only
+  #   missing-policy (on-chain deal that is not saved):  import | report-only
+  reconcile:
+    enabled: ${RECONCILE_ENABLED:true}
+    interval-ms: ${RECONCILE_INTERVAL_MS:3600000}        # hourly
+    initial-delay-ms: ${RECONCILE_INITIAL_DELAY_MS:30000}
+    start-block: ${RECONCILE_START_BLOCK:}               # first scan only; empty = the factory's deployment block, if saved
+    batch-size: ${RECONCILE_BATCH_SIZE:99}
+    orphan-policy: ${RECONCILE_ORPHAN_POLICY:flag}
+    details-policy: ${RECONCILE_DETAILS_POLICY:chain-wins}
+    missing-policy: ${RECONCILE_MISSING_POLICY:import}
+
 springdoc:
   swagger-ui:
     path: /swagger-ui.html

@@ -26,4 +26,19 @@ public record DeploymentState(
         List<String> whitelisted,
         /** Wallets that were funded with the cash token at deployment. */
         List<String> funded,
-        Instant deployedAt) {}
+        Instant deployedAt) {
+
+    /** The same deal with another price per bond (raw cash-token units). */
+    public DeploymentState withPrice(BigInteger price) {
+        return new DeploymentState(adminRegistrarBnd, implementationAuthority, idFactory, factory, gateway, supplyLimitModule,
+                cashToken, dvd, token, identityRegistry, compliance, tokenName, tokenSymbol, supplyLimit, price, whitelisted,
+                funded, deployedAt);
+    }
+
+    /** The same deal with the on-chain fields replaced by what the chain says (the off-chain ones, e.g. the price, stay). */
+    public DeploymentState withChainFields(String newIdentityRegistry, String newCompliance, String newName, String newSymbol) {
+        return new DeploymentState(adminRegistrarBnd, implementationAuthority, idFactory, factory, gateway, supplyLimitModule,
+                cashToken, dvd, token, newIdentityRegistry, newCompliance, newName, newSymbol, supplyLimit, pricePerBondRaw,
+                whitelisted, funded, deployedAt);
+    }
+}

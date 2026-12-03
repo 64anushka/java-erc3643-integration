@@ -45,6 +45,36 @@ public class StateStore {
         }
     }
 
+    /** Replaces the saved deal with the same token address in place (its position, i.e. whether it is the latest, stays). */
+    public synchronized void update(DeploymentState deal) {
+        List<DeploymentState> updated = new ArrayList<>(all());
+        for (int i = 0; i < updated.size(); i++) {
+            if (updated.get(i).token().equalsIgnoreCase(deal.token())) {
+                updated.set(i, deal);
+                write(updated);
+                return;
+            }
+        }
+        save(deal);
+    }
+
+    /** Removes a saved deal (reconciliation policy "remove" only). */
+    public synchronized void remove(String tokenAddress) {
+        List<DeploymentState> updated = new ArrayList<>(all());
+        if (updated.removeIf(saved -> saved.token().equalsIgnoreCase(tokenAddress))) {
+            write(updated);
+        }
+    }
+
+    private void write(List<DeploymentState> updated) {
+        try {
+            mapper.writeValue(file.toFile(), updated);
+            deals = updated;
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not write " + file, e);
+        }
+    }
+
     /** All deployed deals, oldest first. */
     public synchronized List<DeploymentState> all() {
         if (deals == null) {

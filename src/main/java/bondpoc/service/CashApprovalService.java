@@ -47,8 +47,18 @@ public class CashApprovalService {
         this.cashApprovals = cashApprovals;
     }
 
+    /** A deal imported by the reconciliation job has no price per bond until someone sets it. */
+    static void requirePrice(DeploymentState deal) {
+        if (deal.pricePerBondRaw() == null) {
+            throw new ApiException(HttpStatus.CONFLICT, "The deal " + deal.tokenName() + " (" + deal.token() + ") was imported from the "
+                    + "chain by reconciliation and has no price per bond yet - set it first with POST /api/reconciliation/deals/"
+                    + deal.token() + "/price");
+        }
+    }
+
     public CashApprovalResponse buildApproval(CashApprovalRequest request) {
         DeploymentState deal = stateStore.require(request.tokenAddress());
+        requirePrice(deal);
         String investor = Keys.toChecksumAddress(request.investorAddress());
         CashToken cash = cashTokens.get(deal.cashToken());
         BigInteger amountRaw = approvalAmount(request, deal, cash);

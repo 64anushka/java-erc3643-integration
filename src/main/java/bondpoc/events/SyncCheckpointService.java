@@ -15,13 +15,22 @@ public class SyncCheckpointService {
     }
 
     public Optional<Long> lastProcessedBlock() {
-        return repository.findById(APPROVAL_LISTENER).map(SyncCheckpoint::getLastProcessedBlock);
+        return lastProcessedBlock(APPROVAL_LISTENER);
     }
 
     public synchronized void advance(long block) {
-        SyncCheckpoint checkpoint = repository.findById(APPROVAL_LISTENER).orElse(null);
+        advance(APPROVAL_LISTENER, block);
+    }
+
+    /** The checkpoint of another scanner (e.g. the factory reconciliation), by its key. */
+    public Optional<Long> lastProcessedBlock(String key) {
+        return repository.findById(key).map(SyncCheckpoint::getLastProcessedBlock);
+    }
+
+    public synchronized void advance(String key, long block) {
+        SyncCheckpoint checkpoint = repository.findById(key).orElse(null);
         if (checkpoint == null) {
-            repository.save(new SyncCheckpoint(APPROVAL_LISTENER, block));
+            repository.save(new SyncCheckpoint(key, block));
         } else if (block > checkpoint.getLastProcessedBlock()) {
             checkpoint.moveTo(block);
             repository.save(checkpoint);
