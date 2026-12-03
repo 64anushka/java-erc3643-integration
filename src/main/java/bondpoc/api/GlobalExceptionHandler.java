@@ -1,6 +1,7 @@
 package bondpoc.api;
 
 import bondpoc.chain.ChainException;
+import bondpoc.chain.TxOutcomeUnknownException;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -27,6 +28,14 @@ public class GlobalExceptionHandler {
         log.error("Chain error", e);
         return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
                 .body(Map.of("error", ExceptionMessages.causeOrSelfMessage(e)));
+    }
+
+    /** Sent but not confirmed: not a failure, the client has to check the transaction (HTTP 504, not 502). */
+    @ExceptionHandler(TxOutcomeUnknownException.class)
+    ResponseEntity<Map<String, String>> outcomeUnknown(TxOutcomeUnknownException e) {
+        log.error("Transaction not confirmed", e);
+        return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT)
+                .body(Map.of("error", e.getMessage(), "transactionHash", e.hash()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

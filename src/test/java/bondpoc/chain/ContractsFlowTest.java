@@ -73,12 +73,16 @@ class ContractsFlowTest {
 
     /** Contracts wired like Web3Config does. */
     private Contracts contracts(AppProperties.Gas gas) {
+        return contracts(gas, 10);
+    }
+
+    private Contracts contracts(AppProperties.Gas gas, long receiptTimeoutSeconds) {
         if (web3j != null) {
             web3j.shutdown();
         }
         HttpService http = new HttpService(node.url());
         web3j = Web3j.build(http);
-        chain = new ChainClient(new AppProperties(new AppProperties.Chain(node.url(), 10, null, gas), null, null, null, null), web3j, http);
+        chain = new ChainClient(new AppProperties(new AppProperties.Chain(node.url(), receiptTimeoutSeconds, null, gas), null, null, null, null), web3j, http);
         gasProvider = new ChainAwareGasProvider(chain, web3j, gas);
         return new Contracts(web3j, new SignerTransactionManager(chain, web3j, () -> signer, gasProvider), gasProvider, chain);
     }
@@ -266,6 +270,19 @@ class ContractsFlowTest {
         assertThat(node.sent.get(1).getNonce()).isOne();
         assertThat("0x" + node.sent.get(1).getData())
                 .isEqualTo(TREXGateway.encodeDeployTREXSuite(tokenDetails, TREXGateway.ClaimDetails.none()));
+    }
+
+    @Test
+    void aTransactionWithoutAReceiptInTimeIsReportedAsSentNotAsFailed() {
+        contracts = contracts(gas("auto", 25), 0); // no time to wait for the receipt
+        DVDTransferManager dvd = contracts.load(DVDTransferManager::load, DVD);
+
+        assertThatThrownBy(() -> contracts.send("dvd.takeDVDTransfer", dvd.takeDVDTransfer(Numeric.hexStringToByteArray(TRANSFER_ID))))
+                .isInstanceOfSatisfying(TxOutcomeUnknownException.class, e -> {
+                    assertThat(e).hasMessageStartingWith("dvd.takeDVDTransfer: ").hasMessageContaining("may still be mined");
+                    assertThat(e.hash()).startsWith("0x");
+                });
+        assertThat(node.sent).hasSize(1);
     }
 
     @Test
